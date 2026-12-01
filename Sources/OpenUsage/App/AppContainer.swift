@@ -95,6 +95,10 @@ final class AppContainer {
             notificationSettings: { notificationSettings },
             providerIdentityKeys: accountAssembly.identityKeysByCard
         )
+        // A card that follows a login onto another account shows that account's name everywhere.
+        layout.displayNameOverride = { [weak dataStore] id in dataStore?.accountDisplayNames[id] }
+        // Combine Token Usage moves the other Claude cards' token rows onto one card.
+        layout.hidesUsageHistory = { [weak dataStore] id in dataStore?.showsUsageHistoryElsewhere(id) ?? false }
         let iCloudSync = ICloudUsageSyncStore(dataStore: dataStore)
         // Re-enabling a provider should fetch it promptly, so clear any leftover failure backoff before
         // the enablement wake refreshes. `weak` breaks the cycle (dataStore already captures enablement).
@@ -262,6 +266,9 @@ final class AppContainer {
         Task {
             let wakeSignal = RefreshWakeSignal()
             while !Task.isCancelled {
+                // Catch a login that switched accounts (a local read) before the due-provider pass,
+                // so a card never fetches or keeps showing the previous account's limits.
+                await dataStore.refreshSwitchedAccounts()
                 await dataStore.refreshDueProviders()
                 // Re-evaluate quota pace milestones every tick — after the refresh so it sees fresh data,
                 // and on every loop (not just on a fetch) so pace worsening from elapsed time alone still

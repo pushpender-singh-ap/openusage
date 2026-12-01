@@ -329,6 +329,9 @@ final class StatusItemController: NSObject {
         clearStrayFocus()
         button.highlight(true)
         outsideClickMonitor.start()
+        // Opening the popover is when a stale account would be noticed: if Claude Code switched
+        // accounts since the last check, its card shows the new account loading and refreshes now.
+        Task { [dataStore = container.dataStore] in await dataStore.refreshSwitchedAccounts() }
     }
 
     private func hidePanel() {

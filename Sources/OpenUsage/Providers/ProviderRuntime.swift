@@ -41,10 +41,29 @@ protocol ProviderRuntime: AnyObject {
     /// when the entry's account stamp matched the card's known identity. Providers whose in-memory
     /// fallback state doesn't survive a relaunch can hold it for their first degraded refresh.
     func adoptLaunchSnapshot(_ snapshot: ProviderSnapshot)
+
+    /// For a card that follows a login during the session (the Claude Code login card): re-reads
+    /// which account that login names, from local files only, and returns the account the card should
+    /// switch to, or `nil` when it stays put. Must not change any state; `applyAccountSwitch` does.
+    func pendingAccountSwitch() async -> ProviderAccountSwitch?
+
+    /// Rebinds the card to an account `pendingAccountSwitch()` proposed. Called on the main actor while
+    /// no refresh of this card is running, so a fetch never changes accounts halfway through.
+    func applyAccountSwitch(_ change: ProviderAccountSwitch)
 }
 
 extension ProviderRuntime {
     func adoptLaunchSnapshot(_ snapshot: ProviderSnapshot) {}
+    func pendingAccountSwitch() async -> ProviderAccountSwitch? { nil }
+    func applyAccountSwitch(_ change: ProviderAccountSwitch) {}
+}
+
+/// A card moving to another account mid-session, because the login it follows switched accounts.
+struct ProviderAccountSwitch: Equatable, Sendable {
+    /// The identity the card answers for from now on (stamps its cache and scopes its history).
+    let identityKey: String
+    /// The card's name while it shows this account, or `nil` to keep the name it launched with.
+    let displayName: String?
 }
 
 /// Run a blocking, `Sendable` credential load off the MainActor.

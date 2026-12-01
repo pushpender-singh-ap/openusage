@@ -3,7 +3,7 @@
 ## When data updates
 
 - Enabled providers refresh at launch. After that, Claude checks every 10 minutes by default and the other providers check every 5 minutes. Change a provider's interval in **Settings → Automatic Refresh**. The choice applies immediately to all its accounts.
-- Providers due together fetch in parallel. Fast cards update as results arrive, and nearby results are grouped into one update and save (adapted from Runway #47, MIT). Opening the popover leaves the schedule in place.
+- Providers due together fetch in parallel. Fast cards update as results arrive, and nearby results are grouped into one update and save (adapted from Runway #47, MIT). Opening the popover leaves the schedule in place. The one exception: if Claude Code switched accounts since the last check, the Claude card refreshes right away (see [Claude § Switching accounts](providers/claude.md#switching-accounts)).
 - Turning on a provider that hasn't been checked this session fetches it promptly, even during another refresh. A recent Claude check, including a failed attempt, counts toward its next automatic check.
 - The Dashboard and Settings footer counts down to the next enabled provider's check. **Click the countdown or press ⌘R** to refresh immediately. A manual check starts a new interval for the providers it checks.
 - The one-shot `openusage` command uses each provider's interval to decide when to reuse its saved data. `openusage --force` skips that freshness check, like ⌘R.
@@ -19,7 +19,9 @@ Snapshots are cached on disk and load instantly at launch, so you see your last-
 Claude and Codex cache entries also remember which account produced them. If you swap the account
 signed in at the provider's default home between launches, the previous account's cached values are
 discarded at the next launch (the card starts empty and fills on its first fetch) instead of briefly
-showing the old account's limits and plan under the new login.
+showing the old account's limits and plan under the new login. A Claude Code account switch while
+OpenUsage is running works the same way: the previous account's limits leave the card at once, its
+token history stays, and the new account's limits fill in from their first fetch.
 
 A cached value only counts as *fresh* (skip-a-refresh fresh) when it was fetched **during the current running session**. So a value cached in an earlier session always re-fetches on the first pass after launch — you still see it instantly, but the app never waits out the old interval before getting live numbers. This matters after an update: a new app version refreshes right away instead of showing the previous version's data until its interval lapses. Within a session, a freshly fetched value then counts as fresh for one refresh interval before the next pass re-fetches it.
 

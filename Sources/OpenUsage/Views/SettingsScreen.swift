@@ -59,6 +59,7 @@ struct SettingsScreen: View {
             ICloudSyncSettingsSection(sync: container.iCloudSync)
             appearanceSection
             usageDisplaySection
+            claudeAccountsSection
             notificationsSection
             privacySection
             commandLineSection

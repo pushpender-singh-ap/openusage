@@ -48,6 +48,13 @@ enum UsageHistoryAggregator {
         return inputs.mapValues { merge($0, includedDays: includedDays) }
     }
 
+    /// Adds this Mac's histories for several cards into one, within the usual window — the Claude
+    /// accounts a combined card shows. Each session already counts on exactly one card, so the sum
+    /// never counts usage twice.
+    static func combined(_ histories: [ProviderUsageHistory], now: Date = Date()) -> ProviderUsageHistory {
+        merge(histories, includedDays: UsageHistoryWindow.dayKeys(through: now))
+    }
+
     private static func accountHistory(
         in document: UsageHistoryDocument,
         family: String,
@@ -182,18 +189,21 @@ enum UsageHistoryAggregator {
 }
 
 enum UsageHistorySnapshotRenderer {
-    private static let historyLabels: Set<String> = ["Today", "Yesterday", "Last 30 Days", "Usage Trend"]
+    /// The lines rendered from local history (spend tiles and the trend); everything else is live data.
+    static let historyLabels: Set<String> = ["Today", "Yesterday", "Last 30 Days", "Usage Trend"]
 
+    /// `across` names what a combined history spans, for the rows' source note ("Across your Macs").
     static func render(
         local snapshot: ProviderSnapshot,
         history: ProviderUsageHistory,
         descriptor: UsageHistoryDescriptor,
         now: Date = Date(),
-        combined: Bool = true
+        combined: Bool = true,
+        across: String = "your Macs"
     ) -> ProviderSnapshot {
         var result = snapshot
         result.lines.removeAll { historyLabels.contains($0.label) }
-        let baseNote = combined ? "Across your Macs · \(descriptor.sourceNote)" : descriptor.sourceNote
+        let baseNote = combined ? "Across \(across) · \(descriptor.sourceNote)" : descriptor.sourceNote
         SpendTileMapper.appendTokenUsage(
             history.series,
             to: &result.lines,

@@ -4,6 +4,8 @@ Tracks your Claude subscription limits using the login you already have from Cla
 
 Each account and organization gets its own Claude card with separate limits and spending. Signing in to
 the same account and organization through both Claude Code and Claude Desktop still creates only one card.
+The card for your Claude Code login follows Claude Code when you switch accounts (see
+[Switching accounts](#switching-accounts)).
 
 ## What it tracks
 
@@ -87,6 +89,30 @@ Saving a refreshed Claude Code token updates only its access token, refresh toke
 latest credential document. MCP logins and other Claude Code fields are preserved, including changes
 made while OpenUsage was refreshing.
 
+## Switching accounts
+
+When you sign Claude Code in to another account (for example with `/login`), the card for your Claude
+Code login switches with it — no restart needed. OpenUsage checks which account Claude Code is signed in
+to whenever you open the popover, before every refresh, and every few minutes in the background. The
+check only reads Claude Code's own account file on your Mac; it sends nothing over the network.
+
+When the account changes:
+
+- The previous account's limits and plan leave the card right away, and the card shows the new account
+  loading until its limits arrive.
+- The new account's plan and limits come from its own login, checked against that account. The previous
+  account's cached limits and any "Updates blocked by Anthropic" wait don't carry over.
+- Today, Yesterday, Last 30 Days, and Usage Trend keep their totals. Sessions the card already showed
+  keep counting, the new account's sessions are added, and each session counts once. When another card
+  shows the account a session ran under, the session stays on that card (see
+  [The spend tiles](#the-spend-tiles)).
+
+If another card already shows the account you switched to (a Claude Desktop or Claude Swap card), that
+card keeps showing it, and the Claude Code login's card goes back to its own account. With several Claude
+cards, the switched card is named after the account it shows. Cards for Claude Desktop and Claude Swap
+accounts always stay with their own account. The next time OpenUsage starts, it sets up cards for the
+accounts signed in at that moment, as usual.
+
 ## Claude Swap accounts
 
 OpenUsage discovers the saved accounts in Claude Swap's `~/.claude-swap-backup/sequence.json`
@@ -120,16 +146,28 @@ Conductor history attribution is outside this change's scope.
 
 Today / Yesterday / Last 30 Days are computed **locally**: OpenUsage reads the Claude Code session logs under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR`) itself — no external tools needed. Symlinks are followed, so a projects folder linked into a synced location (say, a Dropbox folder) is read all the same. With one known account, Claude usage from the [pi](https://github.com/earendil-works/pi) coding agent counts too: OpenUsage reads pi's session logs under `~/.pi/agent/sessions/` (or `$PI_CODING_AGENT_SESSION_DIR`) and folds any Claude usage there into the same tiles and trend, so a Claude sub driven through pi still shows up here. pi records its own per-message cost, so those dollars come straight from pi rather than being re-estimated. Cowork (the Claude desktop app's agent mode) counts too: it writes the same logs into per-session folders under `~/Library/Application Support/Claude/local-agent-mode-sessions/`, and OpenUsage scans those as well, so desktop agent sessions show up in the tiles alongside terminal ones. Persisted `claude -p` runs count as well. Runs made with `--no-session-persistence` cannot appear because Claude deliberately writes no session log for OpenUsage to read. Advisor work recorded inside a message is counted once under the advisor's own model; the parent's main-model totals are kept separate, and ordinary iteration details are not counted again. A log's recorded fast or standard speed controls its price; OpenUsage does not infer speed from the event date. Days are grouped in your Mac's local time zone, so they line up with your own calendar. Each period is one tile showing cost and tokens together (`$4.08 · 1.2M tokens`); a day with no usage reads **No data** rather than a misleading `$0.00 · 0 tokens` — the same as every other spend-tracking provider. The live Session and Weekly meters are unaffected. The dollars are estimated from token counts at API rates (that's the ⓘ) using the shared [model pricing](../pricing.md); the token counts themselves are measured. No log data leaves your Mac.
 
+Current versions of Claude Code record which account and organization each session ran under. Each
+such session counts on the card for that account, whichever account Claude Code is signed in to now:
+after you switch from a Personal account to a Team account, the Personal card keeps the Personal
+account's history and the Team card counts only the Team account's sessions. If you sign in to another
+account partway through a session, the whole session counts for the account it ended on. A session from
+an account that has no card of its own counts on the Claude Code login's card (or on your only Claude
+card), so it never disappears.
+
+To see all your Claude usage in one place, turn on **Settings → Claude Accounts → Combine Token Usage**.
+Today, Yesterday, Last 30 Days, and Usage Trend from every Claude account then add up on one card (your
+personal account unless you pick another) and leave the other Claude cards; limits stay on each account's
+card. Turn it off to see each account's usage separately again. See [Settings](../settings.md#claude-accounts).
+
 Sessions that do not identify their account, including usage from pi and third-party tools such as
 Conductor, count as long as OpenUsage has never seen more than one Claude account. Once multiple
 accounts are discovered, most unattributed usage is left out instead of being assigned to the wrong card.
 
-The exception is plain terminal sessions. Claude Code only records the account for sessions run
-through Claude Desktop or Remote Control, so ordinary `claude` sessions in the default Claude folder
-(`~/.claude` or `$CLAUDE_CONFIG_DIR`) record none. These count on the card for the account Claude Code
-is currently signed in to, checked again on every refresh. Sessions Claude Desktop lists as its own are left to the Desktop cards. If
-you switched Claude Code to another account in the last 30 days, sessions from before the switch
-also count on the current account's card.
+The exception is plain terminal sessions from older Claude Code versions, which record no account
+unless they ran through Claude Desktop or Remote Control. Those in the default Claude folder
+(`~/.claude` or `$CLAUDE_CONFIG_DIR`) count on the card for the account Claude Code is currently signed
+in to, checked again on every refresh. Sessions Claude Desktop lists as its own are left to the Desktop
+cards.
 
 Subagent logs inherit their parent session's ownership, even when that parent is older than the
 spend window. Sessions with conflicting account or organization records are excluded. OpenUsage

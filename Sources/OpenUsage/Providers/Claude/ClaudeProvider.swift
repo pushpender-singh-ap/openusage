@@ -16,10 +16,13 @@ final class ClaudeProvider: ProviderRuntime {
     }
 
     let provider: Provider
-    let authStore: ClaudeAuthStore
+    /// Replaced only by `rebind(to:)`, when the Claude Code login this card follows switches accounts.
+    private(set) var authStore: ClaudeAuthStore
     let usageClient: ClaudeUsageClient
     let logUsageScanner: ClaudeLogUsageScanner
     let allowsUnattributedPiUsage: Bool
+    /// Set only on the Claude Code login's card; moves that card to whichever account the login names.
+    let loginFollower: ClaudeLoginFollower?
     let now: @Sendable () -> Date
     let pricing: @Sendable () async -> ModelPricing
 
@@ -63,6 +66,7 @@ final class ClaudeProvider: ProviderRuntime {
         usageClient: ClaudeUsageClient = ClaudeUsageClient(),
         logUsageScanner: ClaudeLogUsageScanner = ClaudeLogUsageScanner(),
         allowsUnattributedPiUsage: Bool = true,
+        loginFollower: ClaudeLoginFollower? = nil,
         now: @escaping @Sendable () -> Date = Date.init,
         pricing: @escaping @Sendable () async -> ModelPricing = { await ModelPricingStore.shared.current() }
     ) {
@@ -71,6 +75,7 @@ final class ClaudeProvider: ProviderRuntime {
         self.usageClient = usageClient
         self.logUsageScanner = logUsageScanner
         self.allowsUnattributedPiUsage = allowsUnattributedPiUsage
+        self.loginFollower = loginFollower
         self.now = now
         self.pricing = pricing
     }
@@ -601,6 +606,18 @@ final class ClaudeProvider: ProviderRuntime {
         cachedCredentialFingerprint = fingerprint
         lastGoodUsage = nil
         rateLimitedUntil = nil
+    }
+
+    /// Points the card at another account. Everything learned from the previous login is dropped — its
+    /// last-good limits, rate-limit cooldown, launch snapshot, verified credential, and reset grants —
+    /// so nothing from that account can reach this card under the new one.
+    func rebind(to identityKey: String) {
+        authStore = authStore.bound(to: identityKey)
+        cachedCredentialFingerprint = nil
+        verifiedCredentialFingerprint = nil
+        pendingLaunchSnapshot = nil
+        unsettledResetClaim = nil
+        forgetUsageAfterResetClaim()
     }
 
     /// A claim changed which grants exist, so re-read them on the next refresh. Bumping the epoch stops

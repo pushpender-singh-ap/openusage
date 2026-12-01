@@ -16,12 +16,30 @@ enum ProviderCatalog {
         if claudeCards.isEmpty {
             providers = [ClaudeProvider()]
         } else {
-            providers = claudeCards.map { card in
-                let identity = claudeIdentityKeys[card.id] ?? card.identityKey
+            let cardIdentities = claudeCards.map { claudeIdentityKeys[$0.id] ?? $0.identityKey }
+            let hasLoginCard = claudeCards.contains(where: \.followsDefaultLogin)
+            providers = zip(claudeCards, cardIdentities).map { card, identity in
+                // A session from an account no card shows counts once: on the Claude Code login's card
+                // (or the only card), else on whichever card Claude Code is signed in to right now.
+                let unknownOwners: ClaudeUnknownOwnerHandling = claudeCards.count == 1 || card.followsDefaultLogin
+                    ? .include
+                    : hasLoginCard ? .exclude : .asUnattributed
                 let user = identity.split(separator: "|").first.map(String.init)
+                // Only the Claude Code login's card follows that login to another account mid-session;
+                // it steps back when the login names an account another card already shows.
+                let follower = card.followsDefaultLogin
+                    ? ClaudeLoginFollower(
+                        launchIdentity: identity,
+                        coveredIdentities: Set(cardIdentities).subtracting([identity]),
+                        namesAccounts: claudeCards.count > 1
+                    )
+                    : nil
                 let scanner = ClaudeLogUsageScanner(
                     accountUUID: user, organizationUUID: card.organizationID,
                     allowsUnattributedSessions: card.allowsUnattributedPiUsage,
+                    followedIdentities: { follower?.followedIdentities ?? [] },
+                    otherCardIdentities: Set(cardIdentities).subtracting([identity]),
+                    unknownOwners: unknownOwners,
                     additionalConfigDirectories: card.additionalLogDirectories
                 )
                 return ClaudeProvider(
@@ -38,7 +56,8 @@ enum ProviderCatalog {
                             && card.organizationID != nil && !card.usesDesktopCredentials
                     ),
                     logUsageScanner: scanner,
-                    allowsUnattributedPiUsage: card.allowsUnattributedPiUsage
+                    allowsUnattributedPiUsage: card.allowsUnattributedPiUsage,
+                    loginFollower: follower
                 )
             }
         }

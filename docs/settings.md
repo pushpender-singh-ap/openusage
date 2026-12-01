@@ -45,6 +45,20 @@ iCloud, loading, write, and malformed-file states. See
 | Reset Times | Countdown / Exact time | "Resets in 3h 25m" vs "Resets today at 6:38 PM" — same toggle as clicking a reset label. |
 | Always Show Pacing | Off / On | Off (default) shows pacing only when a metric is close to or over its limit. On surfaces it on every metric with a reset window: on-track rows gain their projection ("~33% left at reset") and an even-pace tick marking where steady use would put you right now. Metrics without a reset window have no pace to show, and a metric with nothing used yet stays plain until something has been spent. |
 
+## Claude Accounts
+
+Shown when you have more than one Claude card (for example a Personal account and a Team account).
+
+| Setting | Options | What it does |
+|---|---|---|
+| Combine Token Usage | on/off | Off (default) shows each account's own Today, Yesterday, Last 30 Days, and Usage Trend on its card, so you can see how much each account used. On adds all your Claude accounts' token usage together on one card and hides those rows on the other Claude cards. Session, Weekly, and other limits always stay on each account's own card. |
+| Show On | your Claude cards | Which card shows the combined usage, while Combine Token Usage is on. Defaults to your personal account (a Free, Pro, or Max plan). If that card is turned off or goes away, the combined usage moves to the personal account, or the first Claude card. |
+
+Each session still counts once, so the combined numbers and Total Spend match the separate ones added up.
+The combined view applies everywhere usage shows (dashboard, menu bar, Total Spend, share cards, and the
+local HTTP API); each account's history is still kept separately, so turning it off restores the per-account
+numbers right away. See [Claude § The spend tiles](providers/claude.md#the-spend-tiles).
+
 ## Notifications
 
 OpenUsage can alert you with a macOS notification when a metric runs low or its pace gets worse, so you don't have to keep the popover open to catch a quota creeping toward its limit. Alerts work while the app runs in the menu bar, even with the popover closed.
@@ -77,7 +91,7 @@ All three alerts default off. The first time you turn one on, OpenUsage asks for
 
 See [Logging](logging.md) for the full behavior: subsystem tags, the file size cap, and the guarantee that secrets are never written.
 
-**Reset All Settings…** also restores the default refresh intervals. It resets appearance, usage display, notifications, privacy, log level, the global shortcut (cleared), Launch at Login (turned off), iCloud sync (turned off), and update preferences (stable channel, automatic checks on). As with Customize's Reset All, layout, order, and menu-bar stars return to their defaults, with providers turned back on for the tools you have installed. The reset cannot be undone.
+**Reset All Settings…** also restores the default refresh intervals. It resets appearance, usage display, Combine Token Usage (turned off), notifications, privacy, log level, the global shortcut (cleared), Launch at Login (turned off), iCloud sync (turned off), and update preferences (stable channel, automatic checks on). As with Customize's Reset All, layout, order, and menu-bar stars return to their defaults, with providers turned back on for the tools you have installed. The reset cannot be undone.
 
 Not touched: provider logins and API keys, cached usage data, and your extra-analytics choice. Turning iCloud sync off as part of the reset works exactly like flipping its toggle off: this Mac's synced history is removed from the shared iCloud data, and your other Macs keep their own.
 

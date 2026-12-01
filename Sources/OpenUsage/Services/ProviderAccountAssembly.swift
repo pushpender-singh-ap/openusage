@@ -10,6 +10,9 @@ struct ClaudeAccountCard: Equatable, Sendable {
     var swapAccount: ClaudeSwapAccount? = nil
     var additionalLogDirectories: [String] = []
     var organizationName: String? = nil
+    /// The card built for the Claude Code login. It follows that login to another account mid-session
+    /// (see `ClaudeLoginFollower`); cards for Desktop and Claude Swap accounts stay with their account.
+    var followsDefaultLogin = false
 }
 
 /// The launch-time account pass: read which account is signed in at each family's default home,
@@ -199,14 +202,16 @@ struct ProviderAccountAssembly {
                $0.family == "claude" && $0.identityKey == defaultIdentity && !$0.removedTombstone
            })
         {
-            let label = outcomes.first(where: { $0.family == "claude" }).flatMap { outcome -> String? in
+            let resolvedLabel = outcomes.first(where: { $0.family == "claude" }).flatMap { outcome -> String? in
                 guard case .resolved(_, let value, _) = outcome.outcome else { return nil }
-                return organizationLabel(value)
-            } ?? "Organization"
+                return value
+            }
             cards.append(ClaudeAccountCard(
                 id: record.id, identityKey: defaultIdentity, organizationID: String(organization),
-                displayName: "Claude — \(label)", usesDesktopCredentials: false,
-                allowsUnattributedPiUsage: allowsUnattributedPiUsage, organizationName: label
+                displayName: defaultLoginDisplayName(identityKey: defaultIdentity, label: resolvedLabel),
+                usesDesktopCredentials: false, allowsUnattributedPiUsage: allowsUnattributedPiUsage,
+                organizationName: organizationLabel(resolvedLabel) ?? "Organization",
+                followsDefaultLogin: true
             ))
             identityKeys.removeValue(forKey: "claude")
             identityKeys[record.id] = defaultIdentity
@@ -217,8 +222,9 @@ struct ProviderAccountAssembly {
             // A UUID without an organization remains a default login, separate from scoped cards.
             cards.append(ClaudeAccountCard(
                 id: record.id, identityKey: defaultIdentity, organizationID: nil,
-                displayName: "Claude: \(record.label ?? "Default Login")", usesDesktopCredentials: false,
-                allowsUnattributedPiUsage: allowsUnattributedPiUsage
+                displayName: defaultLoginDisplayName(identityKey: defaultIdentity, label: record.label),
+                usesDesktopCredentials: false, allowsUnattributedPiUsage: allowsUnattributedPiUsage,
+                followsDefaultLogin: true
             ))
             identityKeys.removeValue(forKey: "claude")
             identityKeys[record.id] = defaultIdentity
@@ -267,7 +273,15 @@ struct ProviderAccountAssembly {
         return ProviderAccountAssembly(identityKeysByCard: identityKeys, claudeCards: cards, codex: codex)
     }
 
-    private static func organizationLabel(_ value: String?) -> String? {
+    /// The name of the Claude Code login's card when several Claude cards are listed. Launch and a
+    /// mid-session account switch (`ClaudeLoginFollower`) both use it, so the two never disagree.
+    /// `label` is the login's "email (Organization)" label.
+    nonisolated static func defaultLoginDisplayName(identityKey: String, label: String?) -> String {
+        guard identityKey.contains("|") else { return "Claude: \(label ?? "Default Login")" }
+        return "Claude — \(organizationLabel(label) ?? "Organization")"
+    }
+
+    nonisolated private static func organizationLabel(_ value: String?) -> String? {
         guard let value, let opening = value.lastIndex(of: "("), value.last == ")" else { return value }
         return String(value[value.index(after: opening)..<value.index(before: value.endIndex)])
     }

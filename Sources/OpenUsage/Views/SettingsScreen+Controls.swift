@@ -29,6 +29,39 @@ extension SettingsScreen {
         }
     }
 
+    /// Combine Token Usage, shown once there are several Claude cards. Limits stay on each account's
+    /// card; only token usage combines.
+    @ViewBuilder
+    var claudeAccountsSection: some View {
+        @Bindable var store = container.dataStore
+        let cards = store.claudeCardIDs
+        if cards.count > 1 {
+            section("Claude Accounts") {
+                row("Combine Token Usage") {
+                    Toggle("", isOn: $store.combinesClaudeAccounts)
+                        .settingsSwitchStyle()
+                }
+                if let target = store.combinedClaudeTarget {
+                    row("Show On") {
+                        picker(Binding(
+                            get: { target },
+                            set: { store.combinedClaudeCardID = $0 }
+                        ), options: cards) { id in
+                            container.layout.provider(id: id)?.displayName ?? id
+                        }
+                        .accessibilityLabel("Show Combined Usage On")
+                    }
+                }
+                Text("Adds Today, Yesterday, Last 30 Days, and Usage Trend from all your Claude accounts to one card. Turn it off to see how much each account used.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
     /// A caption header over a rounded card of rows — the Customize block shape. The header is
     /// inset 8pt so it aligns with the rows' content, matching how Customize lines its provider
     /// headers up with the card rows.

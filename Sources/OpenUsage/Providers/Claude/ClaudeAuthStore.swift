@@ -102,6 +102,18 @@ struct ClaudeAuthStore: Sendable {
         self.now = now
     }
 
+    /// The same sources, verified against another account: the Claude Code login's card uses it when
+    /// that login switches accounts (`ClaudeLoginFollower`). Desktop reads follow the new organization.
+    func bound(to identityKey: String) -> ClaudeAuthStore {
+        let parts = identityKey.split(separator: "|", omittingEmptySubsequences: false)
+        return ClaudeAuthStore(
+            environment: environment, files: files, keychain: keychain, desktop: desktop,
+            desktopOrganization: parts.count == 2 ? String(parts[1]).nilIfEmpty : nil,
+            expectedIdentityKey: identityKey, desktopOnly: desktopOnly, swapAccount: swapAccount,
+            preferOrganizationScopedDesktop: preferOrganizationScopedDesktop, now: now
+        )
+    }
+
     /// All credential sources currently on disk/keychain, in fixed keychain-before-file order, for the
     /// refresh loop to try in order. The provider probes each and — on an auth-expiry error
     /// (`ClaudeAuthError.allowsAuthFallback`) — falls through to the next, so an external `claude`

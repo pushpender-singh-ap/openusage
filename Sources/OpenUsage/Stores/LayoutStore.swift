@@ -103,6 +103,14 @@ final class LayoutStore {
     }
 
     let registry: WidgetRegistry
+    /// The name a card shows right now when it differs from the registry's: the Claude Code login's
+    /// card after it follows that login onto another account. `nil` keeps the registry name. Wired by
+    /// `AppContainer` to `WidgetDataStore.accountDisplayNames`, so every label updates with the switch.
+    @ObservationIgnored var displayNameOverride: @MainActor (String) -> String? = { _ in nil }
+    /// Whether a card's token rows (Today, Yesterday, Last 30 Days, Usage Trend) moved to another card
+    /// and are hidden on the dashboard: the other Claude cards while Combine Token Usage is on. Wired by
+    /// `AppContainer` to `WidgetDataStore.showsUsageHistoryElsewhere`. Customize still lists them.
+    @ObservationIgnored var hidesUsageHistory: @MainActor (String) -> Bool = { _ in false }
     private let persistence: LayoutPersistence
     private let defaultMetricIDs: [String]
     private let defaultPinnedMetricIDs: [String]

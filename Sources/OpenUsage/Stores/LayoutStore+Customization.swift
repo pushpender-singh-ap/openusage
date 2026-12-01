@@ -1,5 +1,11 @@
 extension LayoutStore {
-    func provider(id: String) -> Provider? { registry.provider(id: id) }
+    func provider(id: String) -> Provider? { registry.provider(id: id).map(labeled) }
+
+    /// The provider under the name it shows right now (see `displayNameOverride`).
+    private func labeled(_ provider: Provider) -> Provider {
+        guard let name = displayNameOverride(provider.id) else { return provider }
+        return Provider(id: provider.id, displayName: name, icon: provider.icon, links: provider.links)
+    }
 
     func descriptor(for widget: PlacedWidget) -> WidgetDescriptor? {
         registry.descriptor(id: widget.descriptorID)
@@ -7,6 +13,12 @@ extension LayoutStore {
 
     private func providerID(of widget: PlacedWidget) -> String? {
         registry.descriptor(id: widget.descriptorID)?.providerID
+    }
+
+    /// A row rendered from local history: a spend tile or the Usage Trend.
+    private func showsUsageHistory(_ widget: PlacedWidget) -> Bool {
+        registry.descriptor(id: widget.descriptorID)
+            .map { UsageHistorySnapshotRenderer.historyLabels.contains($0.metricLabel) } ?? false
     }
 
     var visiblePlaced: [PlacedWidget] {
@@ -46,7 +58,7 @@ extension LayoutStore {
     }
 
     private func orderedProviders() -> [Provider] {
-        orderedProviderIDs().compactMap { registry.provider(id: $0) }
+        orderedProviderIDs().compactMap { provider(id: $0) }
     }
 
     /// Enabled (and provider-enabled) widgets grouped by provider, in the user's provider order, each
@@ -54,9 +66,10 @@ extension LayoutStore {
     /// no visible metric are dropped so the dashboard only shows groups that have something to show.
     var displayGroups: [ProviderGroup] {
         orderedProviders().compactMap { provider in
+            let hidesHistory = hidesUsageHistory(provider.id)
             let widgetsByDescriptor = Dictionary(
                 visiblePlaced
-                    .filter { providerID(of: $0) == provider.id }
+                    .filter { providerID(of: $0) == provider.id && !(hidesHistory && showsUsageHistory($0)) }
                     .map { ($0.descriptorID, $0) },
                 uniquingKeysWith: { first, _ in first }
             )
@@ -113,7 +126,7 @@ extension LayoutStore {
     /// provider is disabled so L2 can render dimmed-but-editable. nil for an unknown provider or one
     /// with no metrics — the per-provider slice of `customizeGroups` without the enablement guard.
     func customizeDetail(for providerID: String) -> ProviderMetrics? {
-        guard let provider = registry.provider(id: providerID) else { return nil }
+        guard let provider = provider(id: providerID) else { return nil }
         let metrics = orderedSupportedMetrics(for: providerID)
         guard !metrics.isEmpty else { return nil }
         return ProviderMetrics(

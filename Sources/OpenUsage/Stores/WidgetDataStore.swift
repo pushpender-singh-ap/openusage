@@ -13,7 +13,7 @@ struct StalenessHint: Equatable {
 @Observable
 final class WidgetDataStore {
     let registry: WidgetRegistry
-    private let providersByID: [String: ProviderRuntime]
+    let providersByID: [String: ProviderRuntime]
     private let cache: ProviderSnapshotCache
     private let defaults: UserDefaults
     /// Whether a provider is currently enabled. Injected so the store consults the single
@@ -33,11 +33,12 @@ final class WidgetDataStore {
     /// Quota-notification preferences (three independent triggers). Injected; `nil` disables
     /// notifications entirely (tests and previews that don't wire it).
     private let notificationSettings: (@MainActor () -> NotificationSettingsStore)?
-    /// Card id → the account identity currently signed in there, resolved once at launch by
-    /// `ProviderAccountAssembly`. Drives the snapshot cache's account stamp: writes record the
-    /// producer, and launch loads only paint an entry whose stamp matches. A card absent here has an
-    /// unresolved identity this launch (or isn't account-aware) — its cache behaves as it always did.
-    private let providerIdentityKeys: [String: String]
+    /// Card id → the account identity currently signed in there, resolved at launch by
+    /// `ProviderAccountAssembly`; the Claude Code login's card updates its entry when that login
+    /// switches accounts (`WidgetDataStore+AccountSwitch`). Drives the snapshot cache's account stamp:
+    /// writes record the producer, and loads only use an entry whose stamp matches. A card absent here
+    /// has an unresolved identity this launch (or isn't account-aware) — its cache behaves as it always did.
+    @ObservationIgnored var providerIdentityKeys: [String: String]
     /// Where a fired milestone is delivered: `(idPrefix, title, subtitle, body) -> Bool`. The Bool is
     /// whether it was actually delivered (authorized + scheduled); on false the caller leaves the
     /// milestone un-marked so it retries next pass. Injected so tests can record posts without a live
@@ -47,6 +48,8 @@ final class WidgetDataStore {
     private static let meterStyleKey = "meterStyle"
     private static let resetDisplayModeKey = "resetDisplayMode"
     private static let alwaysShowPacingKey = "alwaysShowPacing"
+    private static let combinesClaudeAccountsKey = "combineClaudeAccounts"
+    private static let combinedClaudeCardKey = "combinedClaudeCard"
     /// How long a provider that just failed is skipped before the loop will probe it again. A failed
     /// refresh isn't cached, so — unlike a success, which the snapshot cache gates for an interval —
     /// nothing else stops the loop from re-probing a broken provider (logged-out Devin/Grok especially)
@@ -72,8 +75,12 @@ final class WidgetDataStore {
     /// is off; machine-local history rows are rebuilt from the union while sync is on.
     var snapshots: [String: ProviderSnapshot] = [:]
     /// Last-good snapshots produced on this Mac. These alone are cached and exported to iCloud, so a
-    /// peer contribution can never echo back out and multiply on the next device.
-    private(set) var localSnapshots: [String: ProviderSnapshot] = [:]
+    /// peer contribution can never echo back out and multiply on the next device. Written here and by
+    /// an account switch (`WidgetDataStore+AccountSwitch`), which drops the previous account's limits.
+    var localSnapshots: [String: ProviderSnapshot] = [:]
+    /// The name a card shows while it follows a login onto an account it wasn't named after (only
+    /// when several Claude cards are listed). Empty otherwise; `LayoutStore` applies it to every label.
+    var accountDisplayNames: [String: String] = [:]
     var refreshingProviderIDs: Set<String> = []
     var refreshSetting: RefreshSetting {
         didSet {
@@ -92,7 +99,9 @@ final class WidgetDataStore {
 
     /// Per-provider earliest next-probe time after a failure (see `failureRetryBackoff`). Not part of
     /// observable UI state, so it's excluded from `@Observable` tracking.
-    @ObservationIgnored private var failureRetryAfter: [String: Date] = [:]
+    @ObservationIgnored var failureRetryAfter: [String: Date] = [:]
+    /// Cards whose account-switch check is reading the login right now (see `followAccountSwitch`).
+    @ObservationIgnored var accountSwitchChecks: Set<String> = []
 
     /// Owns the quota pace-notification subsystem (dedup state, fire/deliver decision, trace). This store
     /// just gathers each pass's enabled bounded metrics and delegates.
@@ -129,6 +138,33 @@ final class WidgetDataStore {
         didSet { defaults.set(alwaysShowPacing, forKey: Self.alwaysShowPacingKey) }
     }
 
+    /// Shows the local token usage of every Claude account (Today, Yesterday, Last 30 Days, Usage
+    /// Trend) on one card instead of each account's own. A display choice only: caches, iCloud files,
+    /// and each account's history stay separate underneath. Off by default. See
+    /// `WidgetDataStore+ClaudeAccounts`.
+    var combinesClaudeAccounts: Bool {
+        didSet {
+            guard combinesClaudeAccounts != oldValue else { return }
+            defaults.set(combinesClaudeAccounts, forKey: Self.combinesClaudeAccountsKey)
+            // Turning it on pins today's default (the personal account), so the card can't move once
+            // another account's plan loads.
+            if combinesClaudeAccounts, !claudeCardIDs.contains(combinedClaudeCardID ?? "") {
+                combinedClaudeCardID = defaultCombinedClaudeCardID
+            }
+            rebuildRenderedSnapshots()
+        }
+    }
+
+    /// The Claude card chosen to show the combined usage. `nil`, or a card that's gone or turned off,
+    /// falls back to the personal account.
+    var combinedClaudeCardID: String? {
+        didSet {
+            guard combinedClaudeCardID != oldValue else { return }
+            defaults.set(combinedClaudeCardID, forKey: Self.combinedClaudeCardKey)
+            rebuildRenderedSnapshots()
+        }
+    }
+
     /// Restores the Usage Display preferences (meter style, reset-time format, always-show-pacing) to
     /// their defaults — the Settings "Reset All Settings" path. Cached usage snapshots are data, not
     /// settings, and stay untouched.
@@ -136,6 +172,8 @@ final class WidgetDataStore {
         meterStyle = .remaining
         resetDisplayMode = .relative
         alwaysShowPacing = false
+        combinesClaudeAccounts = false
+        combinedClaudeCardID = nil
     }
 
     init(
@@ -175,6 +213,8 @@ final class WidgetDataStore {
         self.meterStyle = defaults.enumValue(forKey: Self.meterStyleKey, default: .remaining)
         self.resetDisplayMode = defaults.enumValue(forKey: Self.resetDisplayModeKey, default: .relative)
         self.alwaysShowPacing = defaults.bool(forKey: Self.alwaysShowPacingKey)
+        self.combinesClaudeAccounts = defaults.bool(forKey: Self.combinesClaudeAccountsKey)
+        self.combinedClaudeCardID = defaults.string(forKey: Self.combinedClaudeCardKey)
         // Stale-while-revalidate: load whatever was cached (expired included) so the menu bar and
         // dashboard show last-known values immediately at launch instead of "—"; the refresh loop
         // replaces them as soon as fresh data lands.
@@ -202,6 +242,7 @@ final class WidgetDataStore {
             else { continue }
             providersByID[cardID]?.adoptLaunchSnapshot(snapshot)
         }
+        if combinedClaudeTarget != nil { rebuildRenderedSnapshots() }
     }
 
     /// Evaluate every visible, enabled metric for a quota pace milestone and post a notification for any
@@ -234,11 +275,14 @@ final class WidgetDataStore {
                     data: data
                 )
             }
+        let accountDisplayNames = accountDisplayNames
         await notificationEvaluator.evaluate(
             metrics: metrics,
             toggles: toggles,
             now: now,
-            providerName: { [providersByID] id in providersByID[id]?.provider.displayName ?? id },
+            providerName: { [providersByID] id in
+                accountDisplayNames[id] ?? providersByID[id]?.provider.displayName ?? id
+            },
             post: postNotification
         )
     }
@@ -253,9 +297,13 @@ final class WidgetDataStore {
     func refresh(
         providerID: String,
         force: Bool = false,
-        notifyHistoryChange: Bool = true
+        notifyHistoryChange: Bool = true,
+        checksAccountSwitch: Bool = true
     ) async -> RefreshOutcome {
         guard isProviderEnabled(providerID) else { return .skipped }
+        // A login that switched accounts moves its card first, so the previous account's cache can't
+        // answer for the new one and the fetch below uses the new account.
+        if checksAccountSwitch { await followAccountSwitch(for: providerID) }
         // A TTL-fresh entry that provably belongs to another account (swap since it was written) must
         // not short-circuit the refresh — under persisted freshness (the one-shot CLI) it would copy
         // the previous account's snapshot back in. Treat it as a miss so the fetch overwrites it.
@@ -458,7 +506,7 @@ final class WidgetDataStore {
         )
     }
 
-    private func requestSnapshotRebuild() {
+    func requestSnapshotRebuild() {
         guard snapshotRebuildDeferrals > 0 else {
             rebuildRenderedSnapshots()
             return
@@ -482,10 +530,15 @@ final class WidgetDataStore {
     }
 
     private func rebuildRenderedSnapshots() {
-        guard !peerHistoryDocuments.isEmpty else {
-            snapshots = localSnapshots
+        let rendered = peerHistoryDocuments.isEmpty ? localSnapshots : snapshotsWithPeerHistory()
+        guard let target = combinedClaudeTarget else {
+            snapshots = rendered
             return
         }
+        snapshots = combiningClaudeAccounts(rendered, into: target, acrossMacs: !peerHistoryDocuments.isEmpty)
+    }
+
+    private func snapshotsWithPeerHistory() -> [String: ProviderSnapshot] {
         let renderDate = now()
         let enabledDescriptors = registry.historyDescriptorsByProvider.reduce(
             into: [String: UsageHistoryDescriptor]()
@@ -517,7 +570,7 @@ final class WidgetDataStore {
                 now: renderDate
             )
         }
-        snapshots = rendered
+        return rendered
     }
 
     /// A snapshot that carries only error lines is a failed refresh; its message comes from the badge.
