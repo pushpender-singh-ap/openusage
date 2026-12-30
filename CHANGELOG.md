@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.10.1
+
+### Bug Fixes
+- Restored live Antigravity quotas for recent versions of `agy` and T3 Code. Keep Antigravity, `agy`, or an Antigravity session in T3 Code running to see your plan and limits. By @pushpender-singh-ap
+- Token usage and estimated spend remain visible when Antigravity is closed. By @pushpender-singh-ap
+
+### Privacy
+- OpenUsage now gets live quotas from Antigravity on your Mac. It no longer reads your Antigravity login from Keychain or contacts Google directly for quotas. By @pushpender-singh-ap
+
+[Full changelog](https://github.com/pushpender-singh-ap/openusage/compare/v0.10.0...v0.10.1)
+
+---
+
 ## v0.7.16
 
 > **A new OpenUsage is coming.** The next update removes spend and token tracking, with no transition period, and moves sign-in into the app. To keep these features, stay on this version. Details: [#1441](https://github.com/robinebers/openusage/issues/1441)
