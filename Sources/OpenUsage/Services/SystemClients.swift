@@ -244,8 +244,8 @@ protocol KeychainAccessing: Sendable {
     func readGenericPasswordForCurrentUser(service: String) throws -> String?
     func writeGenericPasswordForCurrentUser(service: String, value: String) throws
     /// Read a generic password scoped to an explicit account (`-a`). Used when another app stored the
-    /// item under a known account name (e.g. Antigravity's `agy` token under service `gemini`,
-    /// account `antigravity`) rather than the current user.
+    /// item under a known account name (e.g. gh's token under service `gh:github.com`, account the
+    /// GitHub login) rather than the current user.
     func readGenericPassword(service: String, account: String) throws -> String?
     /// Update the item belonging to this exact account, without changing another account's login.
     func writeGenericPassword(service: String, account: String, value: String) throws

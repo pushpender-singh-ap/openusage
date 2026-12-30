@@ -37,6 +37,78 @@ func makeAntigravityDatabaseDirectory(
     return (directory, paths)
 }
 
+/// Fakes `ps` and `lsof` for the given processes. Anything else (`security`, most of all) fails the test:
+/// Antigravity must be found without the Keychain.
+struct AntigravityProcesses: ProcessRunning {
+    struct Process: Sendable {
+        var pid: Int32
+        var command: String
+        var ports: [Int]
+    }
+
+    var running: [Process] = []
+
+    func run(executable: String, arguments: [String], environment: [String: String], timeout: TimeInterval) throws -> ProcessResult {
+        switch (executable as NSString).lastPathComponent {
+        case "ps":
+            let lines = running.map { "\($0.pid) \($0.command)" }
+            return ProcessResult(exitCode: 0, stdout: lines.joined(separator: "\n"), stderr: "")
+        case "lsof":
+            let process = running.first { String($0.pid) == arguments.last }
+            let lines = (process?.ports ?? []).map { "agy \(arguments.last ?? "") user 12u IPv4 0x0 0t0 TCP 127.0.0.1:\($0) (LISTEN)" }
+            // Like the real one, `lsof` exits with 1 when nothing matches.
+            return ProcessResult(exitCode: lines.isEmpty ? 1 : 0, stdout: lines.joined(separator: "\n"), stderr: "")
+        default:
+            XCTFail("unexpected subprocess: \(executable)")
+            return ProcessResult(exitCode: 1, stdout: "", stderr: "")
+        }
+    }
+}
+
+/// The file a server publishes for its port, in the shape `agy` 1.6.6 writes.
+func antigravityDaemonFile(pid: Int32, httpsPort: Int = 0, httpPort: Int, csrf: String) -> String {
+    #"{"pid":\#(pid),"httpsPort":\#(httpsPort),"httpPort":\#(httpPort),"lsVersion":"1.6.6","csrfToken":"\#(csrf)","subclientType":"cli"}"#
+}
+
+/// Plain-HTTP quota servers by port. Each answers only its own token and refuses any other with the 401
+/// that `agy` 1.6.6 sends; a port that isn't listed refuses the connection.
+func antigravityServers(tokensByPort: [Int: String]) -> RoutingHTTPClient {
+    RoutingHTTPClient { request in
+        guard request.url.scheme == "http", let port = request.url.port, let token = tokensByPort[port] else {
+            throw URLError(.cannotConnectToHost)
+        }
+        guard request.headers["x-codeium-csrf-token"] == token else {
+            return HTTPResponse(statusCode: 401, headers: [:], body: Data("missing CSRF token".utf8))
+        }
+        let body = request.url.path.hasSuffix("/RetrieveUserQuotaSummary")
+            ? #"{"response":{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.63},{"bucketId":"3p-5h","remainingFraction":0}]}]}}"#
+            : #"{"userStatus":{"userTier":{"name":"Google AI Pro"}}}"#
+        return HTTPResponse(statusCode: 200, headers: [:], body: Data(body.utf8))
+    }
+}
+
+/// A provider that sees only what the test gives it: no real processes, files, stores, or network.
+/// `~/.gemini` is `/Users/x/.gemini`.
+@MainActor
+func makeAntigravityProvider(
+    http: RoutingHTTPClient,
+    running: [AntigravityProcesses.Process] = [],
+    daemonFiles: [String: String] = [:],
+    scanner: AntigravityDbUsageScanner = AntigravityDbUsageScanner(conversationsDirectories: { [] })
+) -> AntigravityProvider {
+    AntigravityProvider(
+        usageClient: AntigravityUsageClient(lsHTTP: http),
+        discovery: LanguageServerDiscovery(
+            processRunner: AntigravityProcesses(running: running),
+            files: FakeFiles(daemonFiles),
+            geminiHome: { "/Users/x/.gemini" }
+        ),
+        dbUsageScanner: scanner,
+        now: { antigravityNow },
+        pricing: { antigravityPricing }
+    )
+}
+
 /// Synthetic protobuf fixtures follow FelixIsaac's original regression coverage in openusage#1058.
 func antigravityVarint(_ value: UInt64) -> [UInt8] {
     var remaining = value

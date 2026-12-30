@@ -209,7 +209,7 @@ final class KeychainAccessorTests: XCTestCase {
         let accessor = SecurityKeychainAccessor(itemAccessor: inProcess, securityTool: securityTool)
 
         for service in [
-            "Claude Code-credentials", "gh:github.com", "cursor-access-token", "cursor-refresh-token", "gemini",
+            "Claude Code-credentials", "gh:github.com", "cursor-access-token", "cursor-refresh-token",
             "com.robinebers.openusage.icloud-sync-device-id.v1",
         ] {
             XCTAssertEqual(try accessor.readGenericPassword(service: service), "security", service)

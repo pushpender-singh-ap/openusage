@@ -1,8 +1,8 @@
 import Foundation
 
-/// One model's quota as returned by any source (LS, Cloud Code models, Cloud Code buckets), normalized
-/// before pooling. `remainingFraction` is 0…1 (1 = full); a model with no quota info is treated as
-/// depleted (0 remaining).
+/// One model's quota from the legacy per-model endpoints, normalized before pooling.
+/// `remainingFraction` is 0…1 (1 = full); a model with no quota info is treated as depleted
+/// (0 remaining).
 struct AntigravityModelConfig: Sendable, Equatable {
     var label: String
     var modelID: String?
@@ -22,7 +22,7 @@ struct AntigravityModelConfig: Sendable, Equatable {
 /// identify its quota's pool or period.
 enum AntigravityUsageMapper {
     /// Internal/duplicate model IDs that should never surface as a meter. Matched against the model ID
-    /// (LS `modelOrAlias.model`, Cloud Code `model`/key); the Cloud Code path also drops `isInternal`.
+    /// (`modelOrAlias.model`).
     static let modelBlacklist: Set<String> = [
         "MODEL_CHAT_20706", "MODEL_CHAT_23310",
         "MODEL_GOOGLE_GEMINI_2_5_FLASH", "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING",
@@ -43,8 +43,8 @@ enum AntigravityUsageMapper {
     ]
 
     /// `RetrieveUserQuotaSummary` → up to five meters, ordered Session, Weekly, Argon Weekly,
-    /// Claude, Claude Weekly. Accepts both the LS envelope (`{"response": {"groups": …}}`) and the bare remote
-    /// payload (`{"groups": …}`).
+    /// Claude, Claude Weekly. Accepts the payload wrapped the way the LS sends it
+    /// (`{"response": {"groups": …}}`) or bare (`{"groups": …}`).
     ///
     /// Nil means "not a summary" (undecodable body / no `groups` anywhere) and the caller may fall back
     /// to the legacy endpoints. A non-nil result — even an empty one — is authoritative: the legacy
@@ -53,26 +53,16 @@ enum AntigravityUsageMapper {
     /// bucket with a missing/unusable `remainingFraction` drops its line (the row reads "No data")
     /// rather than fabricating 0% or 100%.
     static func parseQuotaSummary(_ data: Data) -> [MetricLine]? {
-        parseQuotaSummaries([data])
-    }
-
-    /// Several `RetrieveUserQuotaSummary` bodies (one per Cloud Code host, preferred host first) merged
-    /// by bucket id: the first usable bucket for each id wins. One host can omit a whole pool (seen
-    /// 2026-10-17: the daily host returned only the Claude group), so no single body is trusted to be
-    /// complete. Nil only when no body is a summary; otherwise the same rules as `parseQuotaSummary` apply.
-    static func parseQuotaSummaries(_ bodies: [Data]) -> [MetricLine]? {
-        let groupLists = bodies.compactMap { data -> [QuotaSummaryGroup]? in
-            guard let groups = summaryGroups(data) else {
-                // Callers only parse 2xx bodies, so an undecodable one is schema drift — say so loudly.
-                AppLog.warn(LogTag.plugin("antigravity"), "quota summary response has no decodable groups; treating as not-a-summary")
-                return nil
-            }
-            return groups
+        guard let envelope = try? JSONDecoder().decode(QuotaSummaryEnvelope.self, from: data),
+              let groups = envelope.response?.groups ?? envelope.groups
+        else {
+            // Callers only parse 2xx bodies, so an undecodable one is schema drift — say so loudly.
+            AppLog.warn(LogTag.plugin("antigravity"), "quota summary response has no decodable groups; treating as not-a-summary")
+            return nil
         }
-        guard !groupLists.isEmpty else { return nil }
 
         var pooled: [String: (fraction: Double, resetTime: Date?)] = [:]
-        for bucket in groupLists.joined().filter({ $0.displayName != argonGroupName }).flatMap({ $0.buckets ?? [] }) {
+        for bucket in groups.filter({ $0.displayName != argonGroupName }).flatMap({ $0.buckets ?? [] }) {
             guard let id = bucket.bucketId, summaryBuckets.contains(where: { $0.bucketID == id }) else {
                 AppLog.warn(LogTag.plugin("antigravity"), "quota summary: skipping unrecognized bucket id '\(bucket.bucketId ?? "<absent>")'")
                 continue
@@ -89,8 +79,7 @@ enum AntigravityUsageMapper {
             guard let entry = pooled[spec.bucketID] else { return nil }
             return line(pool: spec.label, fraction: entry.fraction, resetTime: entry.resetTime, periodMs: spec.periodMs)
         }
-        // Argon is judged per body: combining two hosts' Argon groups would read as an ambiguous bucket.
-        if let argon = groupLists.lazy.compactMap(argonWeeklyLine).first {
+        if let argon = argonWeeklyLine(groups) {
             let index = lines.firstIndex {
                 $0.label == AntigravityMetric.claudeLabel || $0.label == AntigravityMetric.claudeWeeklyLabel
             } ?? lines.endIndex
@@ -134,24 +123,6 @@ enum AntigravityUsageMapper {
         )
     }
 
-    /// Whether one summary body already has a usable fraction for all four shared-pool buckets, so no
-    /// other host's answer could add or change those meters under the first-wins merge. Argon is not
-    /// required: accounts without it never report it.
-    static func isCompleteSummary(_ data: Data) -> Bool {
-        guard let groups = summaryGroups(data) else { return false }
-        // Same group rule as the merge: a shared bucket id inside the Argon group never yields a meter.
-        let shared = groups.filter { $0.displayName != argonGroupName }
-        let usable = Set(shared.flatMap { $0.buckets ?? [] }.compactMap { bucket in
-            bucket.remainingFraction?.isFinite == true ? bucket.bucketId : nil
-        })
-        return summaryBuckets.allSatisfy { usable.contains($0.bucketID) }
-    }
-
-    private static func summaryGroups(_ data: Data) -> [QuotaSummaryGroup]? {
-        guard let envelope = try? JSONDecoder().decode(QuotaSummaryEnvelope.self, from: data) else { return nil }
-        return envelope.response?.groups ?? envelope.groups
-    }
-
     // MARK: - Response parsing (legacy per-model endpoints)
 
     /// LS `GetUserStatus` → plan name + model configs. Nil when the body has no `userStatus`.
@@ -176,66 +147,6 @@ enum AntigravityUsageMapper {
             return nil
         }
         return configs.compactMap(config(fromLS:))
-    }
-
-    /// Cloud Code `fetchAvailableModels` → model configs (drops `isInternal`, empty-label models).
-    static func parseCloudCodeModels(_ data: Data) -> [AntigravityModelConfig] {
-        guard let envelope = try? JSONDecoder().decode(CCModelsEnvelope.self, from: data),
-              let models = envelope.models
-        else {
-            return []
-        }
-        return models.compactMap { key, model -> AntigravityModelConfig? in
-            if model.isInternal == true { return nil }
-            guard let label = (model.displayName?.nilIfEmpty) ?? (model.label?.nilIfEmpty) else { return nil }
-            return config(label: label, modelID: model.model?.nilIfEmpty ?? key, quota: model.quotaInfo)
-        }
-    }
-
-    /// Cloud Code `retrieveUserQuota` → buckets keyed by raw model id (e.g. `gemini-3-pro-preview`).
-    static func parseQuotaBuckets(_ data: Data) -> [AntigravityModelConfig] {
-        guard let envelope = try? JSONDecoder().decode(CCQuotaEnvelope.self, from: data),
-              let buckets = envelope.buckets
-        else {
-            return []
-        }
-        return buckets.compactMap { bucket -> AntigravityModelConfig? in
-            guard let id = bucket.modelId?.nilIfEmpty else { return nil }
-            return AntigravityModelConfig(
-                label: id,
-                modelID: id,
-                remainingFraction: bucket.remainingFraction ?? 0,
-                resetTime: bucket.resetTime.flatMap { OpenUsageISO8601.date(from: $0) }
-            )
-        }
-    }
-
-    /// Google One subscription tiers by `paidTier.id`, which is stabler than the display name.
-    static let paidTierPlans = ["g1-pro-tier": "Pro", "g1-ultra-tier": "Ultra", "g1-ultra-lite-tier": "Ultra Lite"]
-
-    /// Cloud Code `loadCodeAssist` → plan name: a known `paidTier.id` first, then the paid tier's name,
-    /// then the current tier's name.
-    static func parseLoadCodeAssistPlan(_ data: Data) -> String? {
-        guard let envelope = try? JSONDecoder().decode(CCLoadEnvelope.self, from: data) else { return nil }
-        if let id = envelope.paidTier?.id, let plan = paidTierPlans[id] { return plan }
-        return formatPlan(envelope.paidTier?.name ?? envelope.currentTier?.name)
-    }
-
-    /// Log-safe outline of a `loadCodeAssist` body — top-level keys and tier ids only (no project id) —
-    /// for diagnosing a response that yields no plan.
-    static func describeTiers(_ data: Data) -> String {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "undecodable body" }
-        func id(_ tier: Any?) -> String { ((tier as? [String: Any])?["id"] as? String) ?? "<none>" }
-        let allowed = (object["allowedTiers"] as? [Any] ?? []).map(id)
-        let ineligible = (object["ineligibleTiers"] as? [[String: Any]] ?? []).map {
-            "\($0["tierId"] as? String ?? "<none>"):\($0["reasonCode"] as? String ?? "<none>")"
-        }
-        return "keys=\(object.keys.sorted()) currentTier=\(id(object["currentTier"])) paidTier=\(id(object["paidTier"])) "
-            + "allowedTiers=\(allowed) ineligibleTiers=\(ineligible)"
-    }
-
-    static func parseProject(_ data: Data) -> String? {
-        (try? JSONDecoder().decode(CCLoadEnvelope.self, from: data))?.cloudaicompanionProject?.nilIfEmpty
     }
 
     // MARK: - Line building (legacy pooling)
@@ -314,8 +225,8 @@ enum AntigravityUsageMapper {
         poolLabel == AntigravityMetric.sessionLabel ? "0_\(poolLabel)" : "1_\(poolLabel)"
     }
 
-    /// Normalize a raw plan/tier string to a short label. LS returns "Google AI Pro" (strip the prefix,
-    /// keep the tail); Cloud Code returns "Gemini Code Assist in Google One AI Pro" (pull the tier word).
+    /// Normalize a raw plan/tier string to a short label: "Google AI Pro" keeps its tail, and a longer
+    /// name such as "Gemini Code Assist in Google One AI Pro" gives up its tier word.
     static func formatPlan(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { return nil }
         if let range = trimmed.range(of: "Google AI "), range.lowerBound == trimmed.startIndex {
@@ -328,25 +239,21 @@ enum AntigravityUsageMapper {
     }
 
     private static func config(fromLS model: LSModelConfig) -> AntigravityModelConfig? {
-        config(label: model.label, modelID: model.modelOrAlias?.model, quota: model.quotaInfo)
-    }
-
-    private static func config(label: String?, modelID: String?, quota: AntigravityQuotaInfo?) -> AntigravityModelConfig? {
-        guard let label = label?.trimmingCharacters(in: .whitespaces).nilIfEmpty else { return nil }
+        guard let label = model.label?.trimmingCharacters(in: .whitespaces).nilIfEmpty else { return nil }
         return AntigravityModelConfig(
             label: label,
-            modelID: modelID,
-            remainingFraction: quota?.remainingFraction ?? 0,
-            resetTime: quota?.resetTime.flatMap { OpenUsageISO8601.date(from: $0) }
+            modelID: model.modelOrAlias?.model,
+            remainingFraction: model.quotaInfo?.remainingFraction ?? 0,
+            resetTime: model.quotaInfo?.resetTime.flatMap { OpenUsageISO8601.date(from: $0) }
         )
     }
 }
 
 // MARK: - Wire types (the documented response shapes; validated only at this boundary)
 
-/// `RetrieveUserQuotaSummary`, both envelopes: the LS wraps the payload in `{"response": {...}}`,
-/// the remote Cloud Code endpoint returns it bare. Every field is optional — third-party parsers have
-/// already regressed by assuming absent fields (defaulting a missing `remainingFraction` to "full").
+/// `RetrieveUserQuotaSummary`, wrapped in `{"response": {...}}` as the LS sends it, or bare. Every
+/// field is optional — third-party parsers have already regressed by assuming absent fields
+/// (defaulting a missing `remainingFraction` to "full").
 private struct QuotaSummaryEnvelope: Decodable {
     let response: QuotaSummaryRoot?
     let groups: [QuotaSummaryGroup]?
@@ -400,17 +307,16 @@ private struct QuotaSummaryBucket: Decodable {
     }
 }
 
-private struct AntigravityQuotaInfo: Decodable {
-    let remainingFraction: Double?
-    let resetTime: String?
-}
-
 private struct LSModelConfig: Decodable {
     let label: String?
     let modelOrAlias: ModelOrAlias?
-    let quotaInfo: AntigravityQuotaInfo?
+    let quotaInfo: QuotaInfo?
 
     struct ModelOrAlias: Decodable { let model: String? }
+    struct QuotaInfo: Decodable {
+        let remainingFraction: Double?
+        let resetTime: String?
+    }
 }
 
 private struct LSUserStatusEnvelope: Decodable {
@@ -429,37 +335,4 @@ private struct LSUserStatusEnvelope: Decodable {
 
 private struct LSCommandConfigsEnvelope: Decodable {
     let clientModelConfigs: [LSModelConfig]?
-}
-
-private struct CCModelsEnvelope: Decodable {
-    let models: [String: CCModel]?
-
-    struct CCModel: Decodable {
-        let model: String?
-        let displayName: String?
-        let label: String?
-        let isInternal: Bool?
-        let quotaInfo: AntigravityQuotaInfo?
-    }
-}
-
-private struct CCLoadEnvelope: Decodable {
-    let cloudaicompanionProject: String?
-    let currentTier: Tier?
-    let paidTier: Tier?
-
-    struct Tier: Decodable {
-        let id: String?
-        let name: String?
-    }
-}
-
-private struct CCQuotaEnvelope: Decodable {
-    let buckets: [Bucket]?
-
-    struct Bucket: Decodable {
-        let modelId: String?
-        let remainingFraction: Double?
-        let resetTime: String?
-    }
 }

@@ -4,8 +4,8 @@ import Security
 /// Keychain access through `/usr/bin/security`, for logins whose own tools save them that way.
 ///
 /// Saving new data resets which apps may read an item without asking: only the app that saved it
-/// keeps access. Claude Code, gh, Cursor's agent, and Antigravity save through `security`, so
-/// OpenUsage reads and saves those logins through it too. The user's Always Allow then survives
+/// keeps access. Claude Code, gh, and Cursor's agent save through `security`, so OpenUsage
+/// reads and saves those logins through it too. The user's Always Allow then survives
 /// every renewal, and OpenUsage's saves never lock those tools out of their own logins.
 struct SecurityToolItemAccessor: SecurityItemAccessing {
     var processRunner: any ProcessRunning = SystemProcessRunner()
@@ -21,7 +21,6 @@ struct SecurityToolItemAccessor: SecurityItemAccessing {
                 CopilotAuthStore.ghKeychainService,
                 CursorAuthStore.keychainAccessTokenService,
                 CursorAuthStore.keychainRefreshTokenService,
-                AntigravityAuthStore.keychainService,
             ].contains(service)
     }
 

@@ -133,20 +133,13 @@ final class AntigravityArgonQuotaTests: XCTestCase {
     }
 
     func testLegacyArgonModelsNeverJoinTheSharedSessionEvenWithNumericQuota() {
-        let json = """
-        {"models":{
-          "argon":{"model":"MODEL_PLACEHOLDER_M421","displayName":"Gemini 4 Argon","quotaInfo":{}},
-          "argon-low":{"model":"gemini-4-argon-low","displayName":"Gemini 4 Argon (Low)","quotaInfo":{"remainingFraction":0.1}},
-          "flash":{"displayName":"Gemini 3.8 Flash (High)","quotaInfo":{"remainingFraction":0.8}}
-        }}
-        """
-        let lines = AntigravityUsageMapper.buildLines(AntigravityUsageMapper.parseCloudCodeModels(Data(json.utf8)))
-        XCTAssertEqual(lines, [.progress(
+        let argon = [
+            ("Gemini 4 Argon", "MODEL_PLACEHOLDER_M421"), ("Gemini 4 Argon (Low)", "gemini-4-argon-low"), ("gemini-4-argon", "gemini-4-argon")
+        ].map { AntigravityModelConfig(label: $0.0, modelID: $0.1, remainingFraction: 0.1, resetTime: nil) }
+        let flash = AntigravityModelConfig(label: "Gemini 3.8 Flash (High)", modelID: "flash", remainingFraction: 0.8, resetTime: nil)
+        XCTAssertEqual(AntigravityUsageMapper.buildLines(argon + [flash]), [.progress(
             label: "Session", used: 20, limit: 100, format: .percent,
             resetsAt: nil, periodDurationMs: MetricPeriod.sessionMs
         )])
-
-        let buckets = Data(#"{"buckets":[{"modelId":"gemini-4-argon","remainingFraction":0.1},{"modelId":"gemini-3.8-flash","remainingFraction":0.8}]}"#.utf8)
-        XCTAssertEqual(AntigravityUsageMapper.buildLines(AntigravityUsageMapper.parseQuotaBuckets(buckets)), lines)
     }
 }

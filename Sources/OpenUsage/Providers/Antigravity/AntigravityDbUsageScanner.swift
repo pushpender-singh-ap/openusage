@@ -55,16 +55,9 @@ actor AntigravityDbUsageScanner {
     }
 
     /// The Gemini homes T3 Code created; each holds the same `antigravity*/conversations` layout as
-    /// `~/.gemini`. A missing root means T3 Code never ran Antigravity. Only directories count, so a
-    /// Finder `.DS_Store` can't fail the listing of every other store.
+    /// `~/.gemini`. A missing root means T3 Code never ran Antigravity.
     static func geminiHomes(underT3Root root: String) throws -> [String] {
-        try listDirectoryNames(at: root)
-            .sorted()
-            .map { root.trimmingTrailingSlashes + "/" + $0 }
-            .filter { path in
-                var isDirectory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
-            }
+        try listSubdirectories(at: root)
     }
 
     /// Each Antigravity surface keeps its own store under `<gemini home>/antigravity*/conversations`:
@@ -77,10 +70,19 @@ actor AntigravityDbUsageScanner {
     /// listing treats a missing directory as empty and reports one it cannot read, whereas an
     /// existence check here would drop an unreadable store as if it held no usage.
     static func conversationsDirectories(underGeminiHome geminiHome: String) throws -> [String] {
-        try listDirectoryNames(at: geminiHome)
-            .filter { $0.hasPrefix("antigravity") }
-            .sorted()
-            .map { geminiHome.trimmingTrailingSlashes + "/" + $0 + "/conversations" }
+        try listSubdirectories(at: geminiHome, prefix: "antigravity").map { $0 + "/conversations" }
+    }
+
+    /// Whether any Antigravity surface keeps a store on this Mac, even one without usage yet. A listing
+    /// that fails counts as one: detection runs once, so the provider stays on and its refresh reports
+    /// the problem.
+    func hasStores() -> Bool {
+        do {
+            return try !conversationsDirectories().isEmpty
+        } catch {
+            AppLog.warn(LogTag.plugin("antigravity"), "couldn't look for conversation stores: \(error.localizedDescription)")
+            return true
+        }
     }
 
     func scan(daysBack: Int = 30, now: Date = Date(), pricing: ModelPricing) async -> LogUsageScan? {
@@ -346,6 +348,19 @@ actor AntigravityDbUsageScanner {
             .filter { $0.hasSuffix(".db") }
             .sorted()
             .map { directory.trimmingTrailingSlashes + "/" + $0 }
+    }
+
+    /// The folders in `path` whose name starts with `prefix`, sorted. A plain file is never a home or a
+    /// store: Finder leaves `.DS_Store` behind, and `~/.gemini` can hold an `antigravity-*` file.
+    private static func listSubdirectories(at path: String, prefix: String = "") throws -> [String] {
+        try listDirectoryNames(at: path)
+            .filter { $0.hasPrefix(prefix) }
+            .sorted()
+            .map { path.trimmingTrailingSlashes + "/" + $0 }
+            .filter { path in
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+            }
     }
 
     /// A directory that does not exist holds nothing; any other listing failure (a permission

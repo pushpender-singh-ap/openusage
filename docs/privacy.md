@@ -44,9 +44,7 @@ Turning the toggle off stops these extra events. Daily activity and crash report
 
 OpenUsage primarily reads credentials that provider tools already keep on your Mac. When it writes a
 user-supplied API key or saves a refreshed credential, the file is replaced atomically and restricted to
-your macOS account (owner read and write only). Antigravity's short-lived refreshed-token cache is tied
-to the current Keychain login using a one-way fingerprint; the refresh credential itself is not copied.
-The cache is never used after logout, an account change, or while Keychain access is unavailable.
+your macOS account (owner read and write only).
 
 Claude Desktop access is strictly read-only. OpenUsage may ask macOS for permission to use the
 `Claude Safe Storage` Keychain item so it can decrypt Desktop's current access token. It never uses

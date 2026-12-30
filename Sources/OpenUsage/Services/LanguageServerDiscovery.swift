@@ -1,13 +1,13 @@
 import Foundation
 
-/// Finds a running Codeium-derived language server (Antigravity's bundled `language_server`, the `agy`
-/// CLI, or that CLI hosted as an ACP agent) and returns the CSRF token + listening ports needed to call
-/// its local Connect-RPC service.
+/// Finds running Codeium-derived language servers (Antigravity's bundled `language_server`, the `agy`
+/// CLI, or that CLI hosted as an ACP agent) and returns the loopback endpoints + CSRF tokens needed to
+/// call their local Connect-RPC service.
 ///
-/// This is a native Swift port of the Tauri host's `ls.discover`: scan `ps` for the process, match it by
-/// name + marker flags, pull `--csrf_token` / `--extension_server_port` from its argv, and read its
-/// listening TCP ports via `lsof`. All work is blocking subprocess I/O, so call `discover` off the main
-/// actor (e.g. via `loadOffMainActor`).
+/// Scans `ps` for the process, matches it by name + marker flags, and reads its listening TCP ports via
+/// `lsof`. The CSRF token comes from the process's argv (`--csrf_token`) or, for builds that keep it out
+/// of `ps`, from the daemon file the server publishes for each port. All work is blocking subprocess and
+/// file I/O, so call `discoverAll` off the main actor (e.g. via `loadOffMainActor`).
 struct LanguageServerDiscovery: Sendable {
     struct Options: Sendable {
         /// Executable name to match (e.g. `language_server`, `agy`).
@@ -15,7 +15,7 @@ struct LanguageServerDiscovery: Sendable {
         /// Lowercased marker values matched against `--app_data_dir` / `--ide_name` / `--override_ide_name`
         /// (exact), falling back to a `/marker/` path substring. Empty means "match any instance".
         var markers: [String]
-        /// Flag whose value is the CSRF token (e.g. `--csrf_token`). Empty means the process has none.
+        /// Flag whose value is the CSRF token (e.g. `--csrf_token`). Empty means argv never carries one.
         var csrfFlag: String
         /// Optional flag carrying an HTTP fallback port (e.g. `--extension_server_port`).
         var portFlag: String?
@@ -23,16 +23,28 @@ struct LanguageServerDiscovery: Sendable {
         var subcommand: String? = nil
     }
 
+    /// One address a server may answer on, with the token that port expects.
+    struct Endpoint: Sendable, Equatable {
+        var scheme: String
+        var port: Int
+        /// Empty when neither argv nor a daemon file names a token: builds before `agy` 1.6.6 need none.
+        var csrf: String
+    }
+
     struct Result: Sendable {
         var pid: Int32
-        var csrf: String
-        var ports: [Int]
-        var extensionPort: Int?
+        /// In the order to try them.
+        var endpoints: [Endpoint]
     }
 
     var processRunner: ProcessRunning = SystemProcessRunner()
+    var files: TextFileAccessing = LocalTextFileAccessor()
+    /// The Gemini home a process uses unless its argv names another.
+    var geminiHome: @Sendable () -> String = { AntigravityDbUsageScanner.geminiHome }
 
-    func discover(_ options: Options) -> Result? {
+    /// Every matching process with something to call, best marker match first. Several can run at once
+    /// (a terminal `agy` beside T3 Code's agent), so callers can move on when one refuses or fails.
+    func discoverAll(_ options: Options) -> [Result] {
         guard let psOutput = try? processRunner.run(
             executable: "/bin/ps",
             arguments: ["-ax", "-o", "pid=,command="],
@@ -40,31 +52,18 @@ struct LanguageServerDiscovery: Sendable {
             timeout: 5
         ), psOutput.succeeded else {
             AppLog.warn(.subprocess, "ls discover: ps failed for \(options.processName)")
-            return nil
+            return []
         }
 
         let candidates = Self.rankedCandidates(psOutput: psOutput.stdout, options: options)
         guard !candidates.isEmpty else {
             AppLog.info(.subprocess, "ls discover: \(options.processName) process not found")
-            return nil
+            return []
         }
 
         let lsofPath = ["/usr/sbin/lsof", "/usr/bin/lsof"].first { FileManager.default.fileExists(atPath: $0) }
 
-        for candidate in candidates {
-            let csrf: String
-            if options.csrfFlag.trimmingCharacters(in: .whitespaces).isEmpty {
-                csrf = ""
-            } else if let value = Self.extractFlag(command: candidate.command, flag: options.csrfFlag) {
-                csrf = value
-            } else {
-                continue
-            }
-
-            let extensionPort = options.portFlag
-                .flatMap { Self.extractFlag(command: candidate.command, flag: $0) }
-                .flatMap { Int($0) }
-
+        return candidates.compactMap { candidate in
             var ports: [Int] = []
             if let lsofPath, let result = try? processRunner.run(
                 executable: lsofPath,
@@ -75,14 +74,128 @@ struct LanguageServerDiscovery: Sendable {
                 ports = Self.parseListeningPorts(result.stdout)
             }
 
-            if ports.isEmpty && extensionPort == nil {
-                continue
-            }
+            let endpoints = endpoints(pid: candidate.pid, command: candidate.command, ports: ports, options: options)
+            guard !endpoints.isEmpty else { return nil }
 
-            AppLog.info(.subprocess, "ls discover: found \(options.processName) pid=\(candidate.pid) ports=\(ports)")
-            return Result(pid: candidate.pid, csrf: csrf, ports: ports, extensionPort: extensionPort)
+            let csrf = endpoints.contains { !$0.csrf.isEmpty } ? "found" : "none"
+            AppLog.info(.subprocess, "ls discover: found \(options.processName) pid=\(candidate.pid) ports=\(ports) csrf=\(csrf)")
+            return Result(pid: candidate.pid, endpoints: endpoints)
+        }
+    }
+
+    /// The addresses to try on one process: those it published in a daemon file, then every other port.
+    /// HTTPS goes before HTTP where a port could be either (the LS serves a self-signed cert), and the
+    /// HTTP-only extension port goes last.
+    private func endpoints(pid: Int32, command: String, ports: [Int], options: Options) -> [Endpoint] {
+        let argvToken = options.csrfFlag.isEmpty ? nil : Self.extractFlag(command: command, flag: options.csrfFlag)
+        let defaultAppDataDir = options.processName.lowercased() == "language_server" ? "antigravity" : "antigravity-cli"
+        var endpoints = argvToken == nil
+            ? publishedEndpoints(pid: pid, command: command, ports: ports, defaultAppDataDir: defaultAppDataDir)
+            : []
+
+        let published = Set(endpoints.map(\.port))
+        for port in ports where !published.contains(port) {
+            endpoints += Self.eitherScheme(port: port, csrf: argvToken ?? "")
         }
 
+        let extensionPort = options.portFlag
+            .flatMap { Self.extractFlag(command: command, flag: $0) }
+            .flatMap { Int($0) }
+        if let extensionPort {
+            endpoints.append(Endpoint(scheme: "http", port: extensionPort, csrf: argvToken ?? ""))
+        }
+        return Self.deduplicated(endpoints)
+    }
+
+    /// Keep the first endpoint for each `(scheme, port)` so published daemon entries win over fallback
+    /// guesses and overlapping files or `--extension_server_port` flags aren't probed twice.
+    private static func deduplicated(_ endpoints: [Endpoint]) -> [Endpoint] {
+        var seen = Set<String>()
+        return endpoints.filter { seen.insert("\($0.scheme):\($0.port)").inserted }
+    }
+
+    private static func eitherScheme(port: Int, csrf: String) -> [Endpoint] {
+        ["https", "http"].map { Endpoint(scheme: $0, port: port, csrf: csrf) }
+    }
+
+    // MARK: - Daemon files
+
+    /// The addresses `pid` published, each with its own token. Only ports `lsof` saw it listening on
+    /// count, so a token never goes to a port the process doesn't own.
+    private func publishedEndpoints(
+        pid: Int32,
+        command: String,
+        ports: [Int],
+        defaultAppDataDir: String
+    ) -> [Endpoint] {
+        let directory = daemonDirectory(command: command, defaultAppDataDir: defaultAppDataDir)
+        return ports.flatMap { port -> [Endpoint] in
+            guard let file = daemonFile(in: directory, pid: pid, port: port) else { return [] }
+            let csrf = file.csrfToken ?? ""
+            // A scheme the server doesn't serve has port 0, which never matches a listening port.
+            var endpoints: [Endpoint] = []
+            if let httpsPort = file.httpsPort, ports.contains(httpsPort) {
+                endpoints.append(Endpoint(scheme: "https", port: httpsPort, csrf: csrf))
+            }
+            if let httpPort = file.httpPort, ports.contains(httpPort) {
+                endpoints.append(Endpoint(scheme: "http", port: httpPort, csrf: csrf))
+            }
+            if let localHttpPort = file.localHttpPort, ports.contains(localHttpPort) {
+                endpoints.append(Endpoint(scheme: "http", port: localHttpPort, csrf: csrf))
+            }
+            return endpoints.isEmpty ? Self.eitherScheme(port: port, csrf: csrf) : endpoints
+        }
+    }
+
+    /// What a running server publishes about itself. It deletes the file on a clean exit.
+    private struct DaemonFile: Decodable {
+        let pid: Int32
+        let httpsPort: Int?
+        let httpPort: Int?
+        let localHttpPort: Int?
+        let csrfToken: String?
+    }
+
+    /// `<gemini dir>/<app data dir>/daemon`, from the process's own flags. The CLI accepts both spellings
+    /// of each flag and resolves a relative or tilde Gemini dir against the home folder, not its working
+    /// directory.
+    private func daemonDirectory(command: String, defaultAppDataDir: String) -> String {
+        let geminiHome = geminiHome()
+        let userHome = (geminiHome as NSString).deletingLastPathComponent.trimmingTrailingSlashes
+        var geminiDir = Self.extractFlag(command: command, flag: "--gemini-dir")
+            ?? Self.extractFlag(command: command, flag: "--gemini_dir")
+            ?? geminiHome
+        if geminiDir == "~" {
+            geminiDir = userHome
+        } else if geminiDir.hasPrefix("~/") {
+            geminiDir = userHome + "/" + geminiDir.dropFirst(2)
+        } else if !geminiDir.hasPrefix("/") {
+            geminiDir = userHome + "/" + geminiDir
+        }
+        let rawAppDataDir = Self.extractFlag(command: command, flag: "--app-data-dir")
+            ?? Self.extractFlag(command: command, flag: "--app_data_dir")
+            ?? defaultAppDataDir
+        let appDataDir = rawAppDataDir.trimmingCharacters(in: CharacterSet(charactersIn: "/")).nilIfEmpty
+            ?? defaultAppDataDir
+        return "\(geminiDir.trimmingTrailingSlashes)/\(appDataDir)/daemon"
+    }
+
+    /// The file `pid` published for one of its ports: `cli_<port>.json` from `agy` and its ACP agent,
+    /// `hub_<port>.json` from the desktop app's server. One naming another pid was left behind by a
+    /// crashed process that had the same port, so its token is no use here.
+    private func daemonFile(in directory: String, pid: Int32, port: Int) -> DaemonFile? {
+        for prefix in ["cli", "hub"] {
+            let path = "\(directory)/\(prefix)_\(port).json"
+            do {
+                guard let text = try files.readTextIfPresent(path) else { continue }
+                let file = try JSONDecoder().decode(DaemonFile.self, from: Data(text.utf8))
+                if file.pid == pid { return file }
+                AppLog.info(.subprocess, "ls discover: ignoring stale \(path) (pid \(file.pid), expected \(pid))")
+            } catch {
+                // Name the file only: its content holds the token.
+                AppLog.warn(.subprocess, "ls discover: couldn't read \(path): \(error.localizedDescription)")
+            }
+        }
         return nil
     }
 
@@ -145,7 +258,8 @@ struct LanguageServerDiscovery: Sendable {
 
         let ideName = extractFlag(command: command, flag: "--ide_name")?.lowercased()
         let overrideIdeName = extractFlag(command: command, flag: "--override_ide_name")?.lowercased()
-        let appData = extractFlag(command: command, flag: "--app_data_dir")?.lowercased()
+        let appData = (extractFlag(command: command, flag: "--app_data_dir")
+            ?? extractFlag(command: command, flag: "--app-data-dir"))?.lowercased()
         if ideName != nil || overrideIdeName != nil || appData != nil {
             let matches = markersLower.contains { marker in
                 ideName == marker || overrideIdeName == marker || appData == marker

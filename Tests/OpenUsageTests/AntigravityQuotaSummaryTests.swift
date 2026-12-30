@@ -3,7 +3,7 @@ import XCTest
 
 /// Covers the `RetrieveUserQuotaSummary` support added by the merged-pools + weekly-limits fix:
 /// the lenient summary parser and the "a parsed summary is authoritative — even empty — and never
-/// falls through to the legacy per-model endpoints" control flow on both transports.
+/// falls through to the legacy per-model endpoints" control flow.
 final class AntigravityQuotaSummaryTests: XCTestCase {
 
     // MARK: - Helpers
@@ -38,13 +38,6 @@ final class AntigravityQuotaSummaryTests: XCTestCase {
         {"bucketId":"gemini-weekly","displayName":"Weekly","window":"weekly","remainingFraction":0.9,"resetTime":"2026-07-06T07:00:00Z"}
       ]}
     ]
-    """
-
-    private let claudeOnlyGroupsJSON = """
-    "groups":[{"displayName":"Claude and GPT models","buckets":[
-      {"bucketId":"3p-5h","window":"5h","remainingFraction":0.4},
-      {"bucketId":"3p-weekly","window":"weekly","remainingFraction":1}
-    ]}]
     """
 
     // MARK: - Parser
@@ -179,219 +172,16 @@ final class AntigravityQuotaSummaryTests: XCTestCase {
         XCTAssertTrue(legacyLabels.isSubset(of: descriptorLabels))
     }
 
-    // MARK: - Provider integration: Cloud Code transport
-
-    @MainActor
-    private func makeCloudCodeProvider(routing: RoutingHTTPClient) -> AntigravityProvider {
-        let inner = #"{"token":{"access_token":"ya29.kc","refresh_token":"1//r","expiry":"2099-01-01T00:00:00Z"}}"#
-        let wrapped = "go-keyring-base64:" + Data(inner.utf8).base64EncodedString()
-        return AntigravityProvider(
-            authStore: AntigravityAuthStore(keychain: FakeKeychain(wrapped), files: FakeFiles()),
-            usageClient: AntigravityUsageClient(lsHTTP: routing, http: routing),
-            discovery: LanguageServerDiscovery(processRunner: NoProcessRunner()),
-            dbUsageScanner: AntigravityDbUsageScanner(conversationsDirectories: { ["/nonexistent-antigravity-tests"] })
-        )
-    }
-
-    /// Regression (2026-11-24): production answered with untouched windows (100% left, resetting a full
-    /// window from now) while the daily host — the one Antigravity's own language server reads — had
-    /// the real usage, and Google sent the Gemini group only to an Antigravity client User-Agent.
-    /// Production went first and won: Claude read 100% left after its 5-hour limit was hit, and
-    /// Session/Weekly read "No data".
-    @MainActor
-    func testCloudCodeSummaryReadsTheDailyHostAsTheAntigravityClient() async {
-        let groupsJSON = fullGroupsJSON
-        let untouchedJSON = #"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1},{"bucketId":"gemini-weekly","remainingFraction":1},{"bucketId":"3p-5h","remainingFraction":1},{"bucketId":"3p-weekly","remainingFraction":1}]}]}"#
-        let routing = RoutingHTTPClient { request in
-            let path = request.url.path
-            if path == AntigravityUsageClient.quotaSummaryPath {
-                // The remote endpoint returns the payload bare (no "response" wrapper).
-                let isDaily = request.url.host == "daily-cloudcode-pa.googleapis.com"
-                return HTTPResponse(statusCode: 200, headers: [:], body: Data((isDaily ? "{\(groupsJSON)}" : untouchedJSON).utf8))
-            }
-            if path.contains("loadCodeAssist") {
-                return HTTPResponse(statusCode: 200, headers: [:], body: Data(#"{"paidTier":{"name":"Google AI Pro"}}"#.utf8))
-            }
-            return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-        }
-        let provider = makeCloudCodeProvider(routing: routing)
-
-        let snapshot = await provider.refresh()
-        XCTAssertEqual(snapshot.plan, "Pro")
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Weekly", "Argon Weekly", "Claude", "Claude Weekly"])
-        XCTAssertEqual(snapshot.lines.map { used($0) }, [25, 10, 40, 60, 0])
-        assertSummaryRequests(routing, hosts: ["daily-cloudcode-pa.googleapis.com"])
-        let summaryRequest = routing.requests.first { $0.url.path == AntigravityUsageClient.quotaSummaryPath }
-        XCTAssertEqual(summaryRequest?.headers["User-Agent"], AntigravityUsageClient.clientUserAgent)
-
-        // Without Antigravity's client metadata loadCodeAssist omits currentTier/paidTier.
-        let planRequest = routing.requests.first { $0.url.path.contains("loadCodeAssist") }
-        let planBody = planRequest?.body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-        XCTAssertEqual(planBody?["metadata"] as? [String: String], [
-            "ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"
-        ])
-    }
-
-    @MainActor
-    func testCloudCodeDaily503FallsBackToPartialProductionSummary() async {
-        let groupsJSON = claudeOnlyGroupsJSON
-        let routing = RoutingHTTPClient { request in
-            if request.url.path == AntigravityUsageClient.quotaSummaryPath {
-                switch request.url.host {
-                case "daily-cloudcode-pa.googleapis.com":
-                    return HTTPResponse(statusCode: 503, headers: [:], body: Data())
-                case "cloudcode-pa.googleapis.com":
-                    return HTTPResponse(statusCode: 200, headers: [:], body: Data("{\(groupsJSON)}".utf8))
-                default:
-                    break
-                }
-            }
-            return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-        }
-
-        let snapshot = await makeCloudCodeProvider(routing: routing).refresh()
-        XCTAssertNil(snapshot.errorCategory)
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Claude", "Claude Weekly"],
-                       "Gemini and Argon rows must stay absent when the fallback has no data for them")
-        XCTAssertEqual(snapshot.lines.map { used($0) }, [60, 0])
-        assertSummaryRequests(routing, hosts: ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"])
-    }
-
-    @MainActor
-    func testCloudCodeDailyTimeoutFallsBackToProductionSummary() async {
-        let groupsJSON = fullGroupsJSON
-        let routing = RoutingHTTPClient { request in
-            if request.url.path == AntigravityUsageClient.quotaSummaryPath {
-                switch request.url.host {
-                case "daily-cloudcode-pa.googleapis.com":
-                    throw URLError(.timedOut)
-                case "cloudcode-pa.googleapis.com":
-                    return HTTPResponse(statusCode: 200, headers: [:], body: Data("{\(groupsJSON)}".utf8))
-                default:
-                    break
-                }
-            }
-            return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-        }
-
-        let snapshot = await makeCloudCodeProvider(routing: routing).refresh()
-        XCTAssertNil(snapshot.errorCategory)
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Weekly", "Argon Weekly", "Claude", "Claude Weekly"])
-        XCTAssertEqual(snapshot.lines.map { used($0) }, [25, 10, 40, 60, 0])
-        assertSummaryRequests(routing, hosts: ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"])
-    }
-
-    private func assertSummaryRequests(
-        _ routing: RoutingHTTPClient, hosts: [String], file: StaticString = #filePath, line: UInt = #line
-    ) {
-        XCTAssertEqual(
-            routing.requests.filter { $0.url.path == AntigravityUsageClient.quotaSummaryPath }.compactMap { $0.url.host },
-            hosts, file: file, line: line
-        )
-        XCTAssertFalse(routing.requests.contains {
-            $0.url.path == AntigravityUsageClient.fetchModelsPath || $0.url.path == AntigravityUsageClient.retrieveQuotaPath
-        }, "a parsed summary must not touch the legacy endpoints", file: file, line: line)
-    }
-
-    @MainActor
-    func testCloudCodeAuthoritativeEmptySummarySkipsLegacyChain() async {
-        // A 200 summary with zero usable buckets is still the answer: the provider must return a
-        // non-error snapshot with empty lines ("No data" rows) — even when the plan lookup fails —
-        // and must never call fetchAvailableModels / retrieveUserQuota, which would fabricate
-        // 100%-used meters from missing quota info.
-        let routing = RoutingHTTPClient { request in
-            if request.url.path.contains("retrieveUserQuotaSummary") {
-                return HTTPResponse(statusCode: 200, headers: [:], body: Data(#"{"groups":[]}"#.utf8))
-            }
-            return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-        }
-        let provider = makeCloudCodeProvider(routing: routing)
-
-        let snapshot = await provider.refresh()
-        XCTAssertNil(snapshot.errorCategory)
-        XCTAssertTrue(snapshot.lines.isEmpty)
-        XCTAssertNil(snapshot.plan)
-        XCTAssertFalse(routing.requests.contains { $0.url.path.contains("fetchAvailableModels") })
-        XCTAssertFalse(routing.requests.contains { $0.url.path == AntigravityUsageClient.retrieveQuotaPath })
-    }
-
-    /// Regression: on 2026-10-17 one Cloud Code host answered with only the Claude group while the
-    /// other returned both, and taking the first 2xx host left Session/Weekly at "No data".
-    @MainActor
-    func testCloudCodeSummaryMergesBucketsAcrossHostsWhenOneOmitsAPool() async {
-        let claudeOnly = """
-        {"groups":[{"displayName":"Claude and GPT models","buckets":[
-          {"bucketId":"3p-weekly","remainingFraction":0.8,"resetTime":"2026-07-06T07:00:00Z"},
-          {"bucketId":"3p-5h","remainingFraction":1,"resetTime":"2026-07-02T15:30:00Z"}
-        ]}]}
-        """
-        let groupsJSON = fullGroupsJSON
-        let routing = RoutingHTTPClient { request in
-            guard request.url.path.contains("retrieveUserQuotaSummary") else {
-                return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-            }
-            let body = request.url.host == "daily-cloudcode-pa.googleapis.com" ? claudeOnly : "{\(groupsJSON)}"
-            return HTTPResponse(statusCode: 200, headers: [:], body: Data(body.utf8))
-        }
-        let provider = makeCloudCodeProvider(routing: routing)
-
-        let snapshot = await provider.refresh()
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Weekly", "Argon Weekly", "Claude", "Claude Weekly"])
-        // Claude buckets come from the daily host (first wins); Gemini and Argon from production.
-        XCTAssertEqual(snapshot.lines.map { used($0) }, [25, 10, 40, 0, 20])
-        assertSummaryRequests(routing, hosts: ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"])
-    }
-
-    @MainActor
-    func testCompletePreferredHostSummaryDoesNotWaitForAStalledHost() async {
-        let groupsJSON = fullGroupsJSON
-        let routing = RoutingHTTPClient { request in
-            guard request.url.path.contains("retrieveUserQuotaSummary") else {
-                return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-            }
-            if request.url.host == "cloudcode-pa.googleapis.com" {
-                try await Task.sleep(for: .seconds(30))
-            }
-            return HTTPResponse(statusCode: 200, headers: [:], body: Data("{\(groupsJSON)}".utf8))
-        }
-        let provider = makeCloudCodeProvider(routing: routing)
-
-        let start = Date()
-        let snapshot = await provider.refresh()
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Weekly", "Argon Weekly", "Claude", "Claude Weekly"])
-        assertSummaryRequests(routing, hosts: ["daily-cloudcode-pa.googleapis.com"])
-    }
-
-    @MainActor
-    func testCloudCodeSummaryFromOneHostSurvivesAuthFailureOnTheOther() async {
-        let groupsJSON = fullGroupsJSON
-        let routing = RoutingHTTPClient { request in
-            guard request.url.path.contains("retrieveUserQuotaSummary") else {
-                return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-            }
-            if request.url.host == "daily-cloudcode-pa.googleapis.com" {
-                return HTTPResponse(statusCode: 403, headers: [:], body: Data())
-            }
-            return HTTPResponse(statusCode: 200, headers: [:], body: Data("{\(groupsJSON)}".utf8))
-        }
-        let provider = makeCloudCodeProvider(routing: routing)
-
-        let snapshot = await provider.refresh()
-        XCTAssertNil(snapshot.errorCategory)
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Weekly", "Argon Weekly", "Claude", "Claude Weekly"])
-    }
-
     // MARK: - Provider integration: language-server transport
 
+    /// A provider with one running Antigravity `language_server` (pid 4276, listening on port 52168).
     @MainActor
     private func makeLSProvider(routing: RoutingHTTPClient) -> AntigravityProvider {
-        AntigravityProvider(
-            authStore: AntigravityAuthStore(keychain: FakeKeychain(nil), files: FakeFiles()),
-            usageClient: AntigravityUsageClient(lsHTTP: routing, http: routing),
-            discovery: LanguageServerDiscovery(processRunner: FakeLSProcessRunner()),
-            dbUsageScanner: AntigravityDbUsageScanner(conversationsDirectories: { ["/nonexistent-antigravity-tests"] })
-        )
+        makeAntigravityProvider(http: routing, running: [.init(
+            pid: 4276,
+            command: "/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token tok --app_data_dir antigravity",
+            ports: [52168]
+        )])
     }
 
     @MainActor
@@ -439,8 +229,7 @@ final class AntigravityQuotaSummaryTests: XCTestCase {
         XCTAssertTrue(snapshot.lines.isEmpty)
         XCTAssertNil(snapshot.plan)
         XCTAssertFalse(routing.requests.contains { $0.url.path.hasSuffix("/GetCommandModelConfigs") })
-        // The authoritative answer stops the probe on the first endpoint: no other LS port, and
-        // never the Cloud Code fallback.
+        // The authoritative answer stops the probe on the first endpoint: no other LS port.
         XCTAssertTrue(routing.requests.allSatisfy { $0.url.host == "127.0.0.1" && $0.url.port == 52168 })
     }
 
@@ -471,26 +260,5 @@ final class AntigravityQuotaSummaryTests: XCTestCase {
         XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Claude"])
         XCTAssertEqual(snapshot.lines.map { used($0) }, [50, 20])
         XCTAssertEqual(snapshot.plan, "Pro")
-    }
-}
-
-/// Returns empty output for every subprocess, so language-server discovery finds nothing and the
-/// provider deterministically exercises the Cloud Code path.
-private struct NoProcessRunner: ProcessRunning {
-    func run(executable: String, arguments: [String], environment: [String: String], timeout: TimeInterval) throws -> ProcessResult {
-        ProcessResult(exitCode: 0, stdout: "", stderr: "")
-    }
-}
-
-/// Fakes a running Antigravity `language_server` (pid 4276, one listening port 52168) so provider
-/// tests exercise the LS probe without real subprocesses.
-private struct FakeLSProcessRunner: ProcessRunning {
-    func run(executable: String, arguments: [String], environment: [String: String], timeout: TimeInterval) throws -> ProcessResult {
-        if executable.hasSuffix("/ps") {
-            let ps = "4276 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token tok --app_data_dir antigravity\n"
-            return ProcessResult(exitCode: 0, stdout: ps, stderr: "")
-        }
-        let lsof = "language_ 4276 user 6u IPv4 0x0 0t0 TCP 127.0.0.1:52168 (LISTEN)\n"
-        return ProcessResult(exitCode: 0, stdout: lsof, stderr: "")
     }
 }

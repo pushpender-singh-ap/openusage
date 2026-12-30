@@ -365,9 +365,7 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
     @MainActor
     func testProviderAddsConversationSpendToHistoryAndTotalSpend() async throws {
         let fixture = try makeDatabaseDirectory()
-        let fixedNow = now
-        let fixedPricing = pricing
-        let timestamp = UInt64(fixedNow.timeIntervalSince1970) - 3_600
+        let timestamp = UInt64(now.timeIntervalSince1970) - 3_600
         let blob = antigravityGenerationBlob(
             model: "gemini-3.6-flash",
             input: 1_000_000,
@@ -377,28 +375,15 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         let sqlite = AntigravityFakeSQLite(rowsByPath: [fixture.paths[0]: [.init(index: 0, blob: blob)]])
         let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
 
-        let routing = RoutingHTTPClient { request in
-            if request.url.path.contains("retrieveUserQuotaSummary") {
-                let response = #"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.8}]}]}"#
-                return HTTPResponse(statusCode: 200, headers: [:], body: Data(response.utf8))
-            }
-            return HTTPResponse(statusCode: 404, headers: [:], body: Data())
-        }
-
-        let credentials = #"{"token":{"access_token":"ya29.test","refresh_token":"1//test","expiry":"2099-01-01T00:00:00Z"}}"#
-        let wrappedCredentials = "go-keyring-base64:" + Data(credentials.utf8).base64EncodedString()
-        let provider = AntigravityProvider(
-            authStore: AntigravityAuthStore(keychain: FakeKeychain(wrappedCredentials), files: FakeFiles()),
-            usageClient: AntigravityUsageClient(lsHTTP: routing, http: routing),
-            discovery: LanguageServerDiscovery(processRunner: EmptyProcessRunner()),
-            dbUsageScanner: scanner,
-            now: { fixedNow },
-            pricing: { fixedPricing }
+        let provider = makeAntigravityProvider(
+            http: antigravityServers(tokensByPort: [5001: ""]),
+            running: [.init(pid: 101, command: "/Users/x/.local/bin/agy", ports: [5001])],
+            scanner: scanner
         )
 
         let snapshot = await provider.refresh()
         XCTAssertNil(snapshot.errorCategory)
-        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Today", "Last 30 Days", "Usage Trend"])
+        XCTAssertEqual(snapshot.lines.map(\.label), ["Session", "Claude", "Today", "Last 30 Days", "Usage Trend"])
         XCTAssertEqual(snapshot.usageHistory?.series.daily.first?.totalTokens, 1_500_000)
 
         let total = TotalSpendAggregator.total(
