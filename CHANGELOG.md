@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.10.2
+
+### Bug Fixes
+- Fixed Z.ai token totals and estimated costs getting stuck when Z.ai reached midnight before your Mac. OpenUsage now groups hourly usage by the local date each hour starts. By @pushpender-singh-ap
+
+### Changelog
+[Full changelog](https://github.com/pushpender-singh-ap/openusage/compare/v0.10.1...v0.10.2)
+
+- [def6c95](https://github.com/pushpender-singh-ap/openusage/commit/def6c950af9a38b53c3133b939e10e6fc3eb2b08) Count Z.ai usage by local day across UTC+8 midnight. By @pushpender-singh-ap
+- [1f8b782](https://github.com/pushpender-singh-ap/openusage/commit/1f8b7828fcae9b083c95a49ed990e68a8b44b41f) Record the v0.10.1 changelog. By @pushpender-singh-ap
+
+---
+
 ## v0.10.1
 
 ### Bug Fixes
