@@ -3,36 +3,28 @@ import Foundation
 /// Reads token accounting from Antigravity's local conversation databases, discovered by FelixIsaac
 /// in openusage#1058/#1120. Transcript JSONL files contain no usable generation token counts.
 ///
-/// SQLite batches are bounded, and oversized protobufs are skipped before `hex(data)` runs: real
+/// SQLite batches are bounded, and large protobufs are decoded in place instead of loaded: real
 /// Antigravity sessions can contain generation blobs hundreds of megabytes in size.
 actor AntigravityDbUsageScanner {
-    static let maximumBlobBytes = 1_048_576
-    static let batchSize = 8
+    /// Records take about 2 KB, except the newest of a conversation, which also holds the conversation.
+    static let maximumLoadedBytes = 65_536
+    static let batchSize = 64
 
     private let sqlite: SQLiteAccessing
     private let conversationsDirectories: @Sendable () throws -> [String]
     private let readFailureReporter: UsageLogReadFailureReporter
-    private let oversizedBlobReporter: UsageLogReadFailureReporter
     private var scanCache: [String: CachedDatabase] = [:]
 
     init(
         sqlite: SQLiteAccessing = SQLiteCLIAccessor(),
         conversationsDirectories: @escaping @Sendable () throws -> [String] = AntigravityDbUsageScanner.defaultConversationsDirectories,
-        readFailureWarning: UsageLogReadFailureReporter.Warning? = nil,
-        oversizedBlobWarning: UsageLogReadFailureReporter.Warning? = nil
+        readFailureWarning: UsageLogReadFailureReporter.Warning? = nil
     ) {
         self.sqlite = sqlite
         self.conversationsDirectories = conversationsDirectories
         self.readFailureReporter = UsageLogReadFailureReporter(
             logTag: LogTag.plugin("antigravity"),
             warning: readFailureWarning
-        )
-        self.oversizedBlobReporter = UsageLogReadFailureReporter(
-            logTag: LogTag.plugin("antigravity"),
-            warning: oversizedBlobWarning ?? { count in
-                let noun = count == 1 ? "database" : "databases"
-                AppLog.warn(LogTag.plugin("antigravity"), "Skipped oversized generation records in \(count) Antigravity \(noun)")
-            }
         )
     }
 
@@ -106,7 +98,6 @@ actor AntigravityDbUsageScanner {
         }
 
         var accumulator = DailyUsageAccumulator()
-        var oversizedPaths: Set<String> = []
 
         for path in paths {
             guard !Task.isCancelled else { return nil }
@@ -116,9 +107,6 @@ actor AntigravityDbUsageScanner {
                 guard let cached else { continue }
                 for event in cached.events {
                     Self.accumulate(event, since: since, pricing: pricing, into: &accumulator)
-                }
-                if cached.sawOversizedBlob {
-                    oversizedPaths.insert(path)
                 }
             } catch {
                 failingPaths[path] = error.localizedDescription
@@ -133,30 +121,22 @@ actor AntigravityDbUsageScanner {
             AppLog.warn(LogTag.plugin("antigravity"), "usage query failed for \(path): \(failingPaths[path] ?? "unknown error")")
         }
 
-        let newlyOversized = await oversizedBlobReporter.update(
-            checkedPaths: checkedPaths,
-            failingPaths: oversizedPaths
-        )
-        for path in newlyOversized.sorted() {
-            AppLog.warn(LogTag.plugin("antigravity"), "generation records larger than \(Self.maximumBlobBytes) bytes skipped in \(path)")
-        }
-
         let result = accumulator.build()
         return result.series.daily.isEmpty && result.unknownModelsByDay.isEmpty ? nil : result
     }
 
-    /// `CASE` prevents SQLite from expanding oversized blobs, while the inner `LIMIT` bounds the
-    /// maximum hex payload returned by any subprocess to roughly `batchSize * maximumBlobBytes * 2`.
+    /// `CASE` returns a null `hex` for a large record, and the `LIMIT` bounds the hex payload of any
+    /// subprocess to `batchSize * maximumLoadedBytes * 2`.
     static func dataSQL(after index: Int) -> String {
         """
-        SELECT json_group_array(json_object('index', g.idx, 'hex',
-            CASE WHEN length(g.data) <= \(maximumBlobBytes) THEN hex(g.data) ELSE NULL END))
+        SELECT json_group_array(json_object('index', idx, 'hex', hex))
         FROM (
-            SELECT idx, data FROM gen_metadata
+            SELECT idx, CASE WHEN length(data) <= \(maximumLoadedBytes) THEN hex(data) END AS hex
+            FROM gen_metadata
             WHERE idx > \(index) AND data IS NOT NULL
             ORDER BY idx
             LIMIT \(batchSize)
-        ) g
+        )
         """
     }
 
@@ -198,6 +178,8 @@ actor AntigravityDbUsageScanner {
         return refreshed
     }
 
+    /// Antigravity appends a record when a call ends, and later only trims the conversation from it, so
+    /// each record needs to be read just once.
     private func readNewRecords(path: String, into cached: inout CachedDatabase) throws {
         while !Task.isCancelled {
             let rows = try readRows(path: path, sql: Self.dataSQL(after: cached.lastIndex))
@@ -207,20 +189,23 @@ actor AntigravityDbUsageScanner {
                 }
                 cached.lastIndex = row.index
 
-                guard let hex = row.hex else {
-                    cached.sawOversizedBlob = true
-                    continue
-                }
-
-                guard let record = Self.bytes(fromHex: hex),
-                      var event = AntigravityProtoDecoder.generationEvent(from: record)
-                else { continue }
+                guard var event = try generationEvent(in: row, path: path) else { continue }
                 // The last resort, for a call that lists no steps: the step with the call's own number.
                 // Most calls take several steps, so that one usually ran earlier than the call.
                 event.stepIndexes.append(row.index)
                 cached.events.append(event)
             }
             if rows.count < Self.batchSize { break }
+        }
+    }
+
+    private func generationEvent(in row: Row, path: String) throws -> AntigravityProtoDecoder.GenerationEvent? {
+        if let hex = row.hex {
+            return Self.bytes(fromHex: hex).flatMap(AntigravityProtoDecoder.generationEvent(from:))
+        }
+        // `idx` is the table's integer primary key, which makes it the rowid too.
+        return try SQLiteBlob.read(path: path, table: "gen_metadata", column: "data", rowID: Int64(row.index)) { blob in
+            try AntigravityProtoDecoder.generationEvent(count: blob.count, read: blob.bytes(in:))
         }
     }
 
@@ -247,7 +232,7 @@ actor AntigravityDbUsageScanner {
 
     private struct Row: Decodable {
         let index: Int
-        /// Nil for a record above `maximumBlobBytes`.
+        /// Nil for a record above `maximumLoadedBytes`.
         let hex: String?
     }
 
@@ -422,6 +407,5 @@ actor AntigravityDbUsageScanner {
         var windowStart: Date
         var lastIndex = -1
         var events: [AntigravityProtoDecoder.GenerationEvent] = []
-        var sawOversizedBlob = false
     }
 }

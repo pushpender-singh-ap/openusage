@@ -105,6 +105,23 @@ final class AntigravityProtoDecoderTests: XCTestCase {
         XCTAssertEqual(AntigravityProtoDecoder.generationEvent(from: cancelledMidway)?.outputTokens, 7)
     }
 
+    func testDecodesALargeRecordWithoutReadingItsConversation() throws {
+        let blob = antigravityGenerationBlob(
+            model: "gemini-4-neon", input: 100, output: 7, cacheRead: 50, label: "Gemini Neon (High)",
+            timestamp: nil, steps: [4, 5], conversationBytes: 2_000_000
+        )
+        var bytesRead = 0
+        let event = AntigravityProtoDecoder.generationEvent(count: blob.count) { range in
+            bytesRead += range.count
+            return Array(blob[range])
+        }
+
+        XCTAssertEqual(event, AntigravityProtoDecoder.generationEvent(from: blob))
+        XCTAssertEqual(event?.cacheReadTokens, 50)
+        XCTAssertEqual(event?.stepIndexes, [4, 5])
+        XCTAssertLessThan(bytesRead, 1_000)
+    }
+
     func testExtractsStepMetadataTimestamp() {
         let stepMeta = antigravityStepMetadata(timestamp: 1_800_000_000)
         XCTAssertEqual(AntigravityProtoDecoder.timestamp(fromStepMetadata: stepMeta), 1_800_000_000)

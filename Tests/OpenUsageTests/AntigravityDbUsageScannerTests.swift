@@ -313,31 +313,6 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         )
     }
 
-    func testOversizedBlobsAreSkippedAndWarnOnlyOnce() async throws {
-        let fixture = try makeDatabaseDirectory()
-        let recorder = Counter()
-        let timestamp = UInt64(now.timeIntervalSince1970) - 3_600
-        let valid = antigravityGenerationBlob(model: "gemini-3.6-flash", input: 10, output: 5, timestamp: timestamp)
-        let sqlite = AntigravityFakeSQLite(rowsByPath: [fixture.paths[0]: [
-            .init(index: 0, blob: nil),
-            .init(index: 1, blob: valid)
-        ]])
-        let scanner = AntigravityDbUsageScanner(
-            sqlite: sqlite,
-            conversationsDirectories: { [fixture.url.path] },
-            oversizedBlobWarning: { _ in _ = recorder.next() }
-        )
-
-        let firstResult = await scanner.scan(now: now, pricing: pricing)
-        let secondResult = await scanner.scan(now: now, pricing: pricing)
-        let first = try XCTUnwrap(firstResult)
-        let second = try XCTUnwrap(secondResult)
-
-        XCTAssertEqual(first.series.daily.first?.totalTokens, 15)
-        XCTAssertEqual(second.series.daily.first?.totalTokens, 15)
-        XCTAssertEqual(recorder.next(), 1)
-    }
-
     func testUnreadableOrCancelledDatabaseCannotPublishPartialHistory() async throws {
         let fixture = try makeDatabaseDirectory(fileNames: ["a.db", "b.db"])
         let recorder = Counter()
@@ -374,13 +349,12 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         XCTAssertNil(cancelled)
     }
 
-    func testBatchSQLBoundsRowsAndSkipsOversizedBlobsBeforeHexExpansion() {
+    func testBatchSQLBoundsRowsAndLeavesLargeRecordsUnexpanded() {
         let sql = AntigravityDbUsageScanner.dataSQL(after: 42)
 
         XCTAssertTrue(sql.contains("WHERE idx > 42 AND data IS NOT NULL"))
         XCTAssertTrue(sql.contains("LIMIT \(AntigravityDbUsageScanner.batchSize)"))
-        XCTAssertTrue(sql.contains("length(g.data) <= \(AntigravityDbUsageScanner.maximumBlobBytes)"))
-        XCTAssertTrue(sql.contains("THEN hex(g.data) ELSE NULL"))
+        XCTAssertTrue(sql.contains("CASE WHEN length(data) <= \(AntigravityDbUsageScanner.maximumLoadedBytes) THEN hex(data) END"))
     }
 
     @MainActor

@@ -139,7 +139,8 @@ func antigravityStepMetadata(timestamp: UInt64) -> [UInt8] {
     antigravityBytesField(1, antigravityVarintField(1, timestamp))
 }
 
-/// `steps` are the conversation steps the call produced, and `error` ends a failed call.
+/// `steps` are the conversation steps the call produced, `error` ends a failed call, and
+/// `conversationBytes` stands in for the conversation that a store's newest record also holds.
 func antigravityGenerationBlob(
     model: String?,
     input: UInt64,
@@ -149,7 +150,8 @@ func antigravityGenerationBlob(
     label: String? = nil,
     timestamp: UInt64?,
     steps: [UInt64] = [],
-    error: String? = nil
+    error: String? = nil,
+    conversationBytes: Int = 0
 ) -> [UInt8] {
     let usage = antigravityVarintField(1, systemPrompt)
         + antigravityVarintField(2, input)
@@ -157,6 +159,9 @@ func antigravityGenerationBlob(
         + antigravityVarintField(5, cacheRead)
 
     var event: [UInt8] = []
+    if conversationBytes > 0 {
+        event += antigravityBytesField(2, Array(repeating: 0x20, count: conversationBytes))
+    }
     if let model {
         event += antigravityBytesField(19, Array(model.utf8))
     }
@@ -182,7 +187,7 @@ func antigravityGenerationBlob(
 
 struct AntigravityFixtureRow: Sendable {
     var index: Int
-    var blob: [UInt8]?
+    var blob: [UInt8]
 }
 
 final class AntigravityFakeSQLite: SQLiteAccessing, @unchecked Sendable {
@@ -219,10 +224,7 @@ final class AntigravityFakeSQLite: SQLiteAccessing, @unchecked Sendable {
             .filter { $0.index > cursor }
             .sorted { $0.index < $1.index }
             .prefix(AntigravityDbUsageScanner.batchSize)
-            .map { row in
-                let value: Any = row.blob.map(antigravityHex) ?? NSNull()
-                return ["index": row.index, "hex": value]
-            }
+            .map { ["index": $0.index, "hex": antigravityHex($0.blob)] }
 
         let json = try JSONSerialization.data(withJSONObject: rows)
         return String(decoding: json, as: UTF8.self)

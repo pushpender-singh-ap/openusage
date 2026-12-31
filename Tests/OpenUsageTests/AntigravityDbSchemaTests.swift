@@ -244,4 +244,38 @@ final class AntigravityDbSchemaTests: XCTestCase {
             ]
         )
     }
+
+    /// The newest record of a conversation also holds the conversation, which can make it far too large to
+    /// load, until Antigravity trims it for the next call. Each call counts once, whichever size it has.
+    func testCountsTheNewestRecordOnceAlthoughItHoldsTheConversation() async throws {
+        let fixture = try makeDatabaseDirectory()
+        let sqlite = SQLiteCLIAccessor()
+        let step = antigravityHex(antigravityStepMetadata(timestamp: UInt64(now.timeIntervalSince1970) - 3_600))
+        let trimmed = antigravityHex(antigravityGenerationBlob(
+            model: "gemini-3.6-flash", input: 100, output: 50, timestamp: nil, steps: [0]
+        ))
+        // From a file, because this much hex does not fit on a command line.
+        let untrimmed = fixture.url.appendingPathComponent("untrimmed")
+        try Data(antigravityGenerationBlob(
+            model: "gemini-3.6-flash", input: 100, output: 50, timestamp: nil, steps: [0], conversationBytes: 2_000_000
+        )).write(to: untrimmed)
+        try sqlite.execute(path: fixture.path, sql: """
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+            INSERT INTO gen_metadata (idx, data) VALUES (0, readfile('\(untrimmed.path)'));
+            INSERT INTO steps (idx, metadata) VALUES (0, X'\(step)');
+            """)
+        let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
+
+        let first = await scanner.scan(now: now, pricing: pricing)
+        XCTAssertEqual(try XCTUnwrap(first).series.daily.first?.totalTokens, 150)
+
+        try sqlite.execute(path: fixture.path, sql: """
+            UPDATE gen_metadata SET data = X'\(trimmed)' WHERE idx = 0;
+            INSERT INTO gen_metadata (idx, data) VALUES (1, readfile('\(untrimmed.path)'));
+            """)
+        let second = await scanner.scan(now: now, pricing: pricing)
+        XCTAssertEqual(try XCTUnwrap(second).series.daily.first?.totalTokens, 300)
+    }
 }
