@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.10.3
+
+### Privacy
+- OpenUsage no longer saves your sign-in tokens in macOS's web cache. Until now, macOS kept copies of the app's requests there in plain text, tokens included. The cache is now off, and this version deletes the old copies when it starts. By @pushpender-singh-ap
+
+### Bug Fixes
+- Gemini Helium usage is no longer missing from your Antigravity totals and costs. The same fix covers other models that price lists know under another name. By @pushpender-singh-ap
+- Antigravity usage counts on the day it really happened, also when a conversation runs past midnight. By @pushpender-singh-ap
+- Very large Antigravity records (over 1 MB) are no longer skipped, so the latest call of a long conversation counts too. By @pushpender-singh-ap
+- Antigravity calls that failed before producing anything no longer appear as unknown models. By @pushpender-singh-ap
+
+### Performance
+- Refreshing Antigravity is about 7 times faster, and about 9 times faster right after launch. By @pushpender-singh-ap
+
+### Changelog
+[Full changelog](https://github.com/pushpender-singh-ap/openusage/compare/v0.10.2...v0.10.3)
+
+- [c0a7bb6](https://github.com/pushpender-singh-ap/openusage/commit/c0a7bb65f8d70b09426386c441a0d8a4fa975e97) Stop starting helper programs on every Antigravity refresh. By @pushpender-singh-ap
+- [90e1ac2](https://github.com/pushpender-singh-ap/openusage/commit/90e1ac2a6e9efbda2ef42ca046c4d0c89f6849f3) Stop saving sign-in tokens in macOS's web cache. By @pushpender-singh-ap
+- [4fb690c](https://github.com/pushpender-singh-ap/openusage/commit/4fb690c5b041f243d6fbb9fa2f0e4cb0625bf483) Count Antigravity generation records too large to load. By @pushpender-singh-ap
+- [f8de928](https://github.com/pushpender-singh-ap/openusage/commit/f8de9286660408159d2bce67b8d5c96c97852f05) Count Antigravity calls on the day their own steps ran. By @pushpender-singh-ap
+- [71ed2e3](https://github.com/pushpender-singh-ap/openusage/commit/71ed2e332472a4262491ebf3191464a8ab0f033c) Price Antigravity models by their label when the ID is unknown. By @pushpender-singh-ap
+- [56e0c92](https://github.com/pushpender-singh-ap/openusage/commit/56e0c925caf0a1cfca878e5805b8eb3cae600ba6) Ignore Antigravity calls that failed before generating anything. By @pushpender-singh-ap
+
+---
+
 ## v0.10.2
 
 ### Bug Fixes
