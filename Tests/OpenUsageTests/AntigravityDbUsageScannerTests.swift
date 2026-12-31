@@ -60,6 +60,30 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         )
     }
 
+    /// Antigravity logs `gemini-4-helium`, but price lists only know the model as `gemini-helium`.
+    func testPricesAModelByItsLabelWhenPriceListsDoNotKnowItsID() async throws {
+        let fixture = try makeDatabaseDirectory()
+        let timestamp = UInt64(now.timeIntervalSince1970) - 3_600
+        let sqlite = AntigravityFakeSQLite(rowsByPath: [fixture.paths[0]: [
+            .init(index: 0, blob: antigravityGenerationBlob(
+                model: "gemini-4-helium", input: 1_000_000, output: 100_000, cacheRead: 2_000_000,
+                label: "Gemini Helium (High)", timestamp: timestamp
+            )),
+        ]])
+        let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
+        let rates = ModelRates(inputPerMillion: 1.5, outputPerMillion: 7.5, cacheWritePerMillion: 1.5, cacheReadPerMillion: 0.075)
+        let catalog = PricingCatalog(entries: ["gemini/gemini-helium": rates])
+
+        let result = await scanner.scan(
+            now: now, pricing: ModelPricing(supplement: PricingSupplement(), primary: catalog, secondary: PricingCatalog())
+        )
+        let scan = try XCTUnwrap(result)
+        XCTAssertTrue(scan.unknownModelsByDay.isEmpty)
+        XCTAssertEqual(scan.modelUsage?.daily.first?.models.map(\.model), ["gemini-helium"])
+        XCTAssertEqual(scan.series.daily.first?.totalTokens, 3_100_000)
+        XCTAssertEqual(try XCTUnwrap(scan.series.daily.first?.costUSD), 2.4, accuracy: 0.000_001)
+    }
+
     func testBookkeepingRowsAndFailedCallsDoNotRaiseTheUnknownModelWarning() async throws {
         let fixture = try makeDatabaseDirectory()
         let timestamp = UInt64(now.timeIntervalSince1970) - 3_600

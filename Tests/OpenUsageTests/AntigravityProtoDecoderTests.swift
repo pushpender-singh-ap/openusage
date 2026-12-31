@@ -65,12 +65,20 @@ final class AntigravityProtoDecoderTests: XCTestCase {
 
     func testModelCandidatesPreferLabelsForPlaceholdersAndFoldTieredIDs() {
         typealias Scanner = AntigravityDbUsageScanner
-        XCTAssertEqual(Scanner.modelCandidates(id: "gemini-default", label: "Gemini 3.5 Flash (Low)"), ["Gemini 3.5 Flash (Low)", "gemini-default"])
+        XCTAssertEqual(Scanner.modelCandidates(id: "gemini-default", label: "Gemini 3.5 Flash (Low)"), ["Gemini 3.5 Flash (Low)", "gemini-3.5-flash", "gemini-default"])
         XCTAssertEqual(Scanner.modelCandidates(id: "gemini-pro-default", label: nil), ["gemini-pro-default"])
-        XCTAssertEqual(Scanner.modelCandidates(id: nil, label: "Claude Opus 4.6 (Thinking)"), ["Claude Opus 4.6 (Thinking)"])
-        XCTAssertEqual(Scanner.modelCandidates(id: "gemini-3.7-flash-high", label: "Gemini 3.7 Flash (High)"), ["gemini-3.7-flash-high", "Gemini 3.7 Flash (High)"])
+        XCTAssertEqual(Scanner.modelCandidates(id: nil, label: "Claude Opus 4.6 (Thinking)"), ["Claude Opus 4.6 (Thinking)", "claude-opus-4.6"])
+        XCTAssertEqual(Scanner.modelCandidates(id: "gemini-3.7-flash-high", label: "Gemini 3.7 Flash (High)"), ["gemini-3.7-flash-high", "Gemini 3.7 Flash (High)", "gemini-3.7-flash"])
         XCTAssertEqual(Scanner.modelCandidates(id: "gemini-3.7-flash-tiered", label: nil), ["gemini-3.7-flash"])
         XCTAssertEqual(Scanner.modelCandidates(id: nil, label: nil), [])
+    }
+
+    func testLabelsThatCouldNameAnotherRateGiveNoAPIName() {
+        typealias Scanner = AntigravityDbUsageScanner
+        XCTAssertEqual(Scanner.modelCandidates(id: "gemini-4-helium-f", label: "Gemini Helium (Fast)"), ["gemini-4-helium-f", "Gemini Helium (Fast)"])
+        // Cursor's own Auto model is in the price list as `auto`.
+        XCTAssertEqual(Scanner.modelCandidates(id: nil, label: "Auto"), ["Auto"])
+        XCTAssertEqual(Scanner.modelCandidates(id: nil, label: "Auto (High)"), ["Auto (High)"])
     }
 
     func testSystemPromptOnlyRowsWithoutAnyModelAreBookkeepingNotGenerations() {

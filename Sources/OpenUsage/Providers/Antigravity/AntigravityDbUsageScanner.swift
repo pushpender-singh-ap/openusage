@@ -292,17 +292,36 @@ actor AntigravityDbUsageScanner {
     /// Shown in the unknown-model warning for a generation whose blob names no model at all.
     static let unknownModel = "Unknown Antigravity Model"
 
-    /// Names to price by, in order of preference. Antigravity logs `gemini-default` /
-    /// `gemini-pro-default` as the ID when the picker is on its default choice and records the model
-    /// that served the turn as the label, so placeholders prefer the label and fall back to the ID.
+    /// Names to price by, in order of preference: the ID, the label, and the label as an API name.
+    /// Antigravity logs `gemini-default` / `gemini-pro-default` as the ID when the picker is on its
+    /// default choice and records the model that served the turn as the label, so placeholders prefer
+    /// the label and fall back to the ID.
     /// Subagent tiers (`flash_lite`, `flash`, `pro`) resolve through a server-sent `TieredModelConfig`
     /// and log the result with a `-tiered` suffix; that is the same model at the same rate, so it is
     /// shown under the base name.
     static func modelCandidates(id: String?, label: String?) -> [String] {
         let id = id.map { $0.hasSuffix("-tiered") ? String($0.dropLast("-tiered".count)) : $0 }
+        let labelNames = [label, label.flatMap(apiName(fromLabel:))]
         let isPlaceholder = id?.hasSuffix("-default") ?? false
-        return (isPlaceholder ? [label, id] : [id, label]).compactMap { $0 }
+        return (isPlaceholder ? labelNames + [id] : [id] + labelNames).compactMap { $0 }
     }
+
+    /// The name price lists use for a labelled model, which can differ from the ID: "Gemini Helium (High)"
+    /// is `gemini-helium` there, but Antigravity logs `gemini-4-helium`. Nil when the name could stand for
+    /// another rate, so that the model stays unpriced: effort levels share one, but "Fast" might not, and
+    /// a single word such as "Auto" matches other providers' models.
+    private static func apiName(fromLabel label: String) -> String? {
+        let parts = label.lowercased().split(separator: "(", maxSplits: 1)
+        guard let name = parts.first else { return nil }
+        if parts.count == 2 {
+            let qualifier = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: ") "))
+            guard sameRateQualifiers.contains(qualifier) else { return nil }
+        }
+        let words = name.split(separator: " ")
+        return words.count > 1 ? words.joined(separator: "-") : nil
+    }
+
+    private static let sameRateQualifiers: Set = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "thinking"]
 
     static func bytes(fromHex hex: String) -> [UInt8]? {
         guard hex.utf8.count.isMultiple(of: 2) else { return nil }
