@@ -46,6 +46,10 @@ OpenUsage primarily reads credentials that provider tools already keep on your M
 user-supplied API key or saves a refreshed credential, the file is replaced atomically and restricted to
 your macOS account (owner read and write only).
 
+Requests to providers carry your sign-in tokens, so OpenUsage keeps macOS's web cache turned off: it
+would save a copy of each request, token included, in plain text. Versions up to 0.10.2 left it on. The
+copies they saved in `~/Library/Caches` are deleted when a newer version starts.
+
 Claude Desktop access is strictly read-only. OpenUsage may ask macOS for permission to use the
 `Claude Safe Storage` Keychain item so it can decrypt Desktop's current access token. It never uses
 Desktop's rotating refresh token and never modifies Desktop's config, cookies, or Keychain data.

@@ -68,6 +68,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // the instance guard above stays as the referee for the remaining triggers. Runs after the
         // guard on purpose, so only the surviving copy touches the file.
         LegacyLaunchAgentCleanup.removeLeftoverAgent()
+        // Before anything connects to the network, and after the guard, so another running copy never
+        // loses files it has open.
+        WebCacheRemoval.run()
         // App-wide theme override (NSApp.appearance): the popover ignores SwiftUI's
         // preferredColorScheme, so the override is applied at the AppKit level once at launch;
         // the Theme picker on the Settings screen re-applies it on change.
