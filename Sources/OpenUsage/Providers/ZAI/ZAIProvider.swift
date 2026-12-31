@@ -61,89 +61,52 @@ final class ZAIProvider: ProviderRuntime {
         // The quota endpoint is required; the subscription endpoint is best-effort (plan name only),
         // so a failure there must not blank out the meters. Both are fetched, and whatever the quota
         // returns is mapped alongside the plan name if the subscription succeeded.
-        let quota = await load { try await usageClient.fetchQuota(apiKey: auth.apiKey) }
-        let subscription = await loadOptional { try await usageClient.fetchSubscription(apiKey: auth.apiKey) }
-
-        switch quota {
-        case .success(let body):
-            // A valid key whose account has no GLM Coding Plan gets a 2xx with `success:false`. Surface
-            // that as a clear provider warning (the header's amber notice) rather than three blank "No
-            // data" meters that don't explain why nothing's there.
+        do {
+            let body = try await usageClient.fetchQuota(apiKey: auth.apiKey)
             if ZAIUsageMapper.isNoCodingPlan(body) {
                 return ProviderSnapshot.error(provider: provider, error: ZAIUsageError.noCodingPlan)
             }
+            let subscription: Data?
             do {
-                let mapped = try ZAIUsageMapper.map(quotaBody: body, subscriptionBody: subscription)
-                let history = await loadHistory(apiKey: auth.apiKey, now: refreshedAt)
-                var lines = mapped.lines
-                if !history.lines.isEmpty {
-                    lines.removeAll { $0 == .noUsageData }
-                    lines += history.lines
-                }
-                return ProviderSnapshot.make(provider: provider, plan: mapped.plan, lines: lines,
-                                             refreshedAt: refreshedAt, warning: history.warning)
+                subscription = try await usageClient.fetchSubscription(apiKey: auth.apiKey)
             } catch {
-                return ProviderSnapshot.error(provider: provider, error: error)
+                AppLog.warn(LogTag.plugin("zai"), "Couldn't load plan name. \(error.localizedDescription)")
+                subscription = nil
             }
-        case .authFailure:
-            return ProviderSnapshot.error(provider: provider, error: ZAIAuthError.invalidKey)
-        case .failed(let error):
+            let mapped = try ZAIUsageMapper.map(quotaBody: body, subscriptionBody: subscription)
+            let history = await loadHistory(apiKey: auth.apiKey, now: refreshedAt)
+            var lines = mapped.lines
+            if !history.lines.isEmpty {
+                lines.removeAll { $0 == .noUsageData }
+                lines += history.lines
+            }
+            return ProviderSnapshot.make(provider: provider, plan: mapped.plan, lines: lines,
+                                         refreshedAt: refreshedAt, warning: history.warning)
+        } catch {
             return ProviderSnapshot.error(provider: provider, error: error)
         }
     }
 
     /// History failure must explain the missing rows without hiding healthy quota meters.
     private func loadHistory(apiKey: String, now: Date) async -> (lines: [MetricLine], warning: String?) {
-        let result = await load { try await usageClient.fetchModelUsage(apiKey: apiKey, now: now) }
         do {
-            switch result {
-            case .success(let body):
-                let usage = try ZAIUsageHistoryMapper.map(body, now: now, pricing: await pricing())
-                var lines: [MetricLine] = []
-                SpendTileMapper.appendTokenUsage(usage, to: &lines, now: now, estimated: true)
-                if usage.daily.contains(where: { $0.totalTokens > 0 && $0.costUSD == nil }) {
-                    let warning = "GLM-5.3 pricing unavailable. Showing Z.ai tokens only."
-                    AppLog.warn(LogTag.plugin("zai"), warning)
-                    return (lines, warning)
-                }
-                return (lines, nil)
-            case .authFailure:
-                throw ZAIAuthError.invalidKey
-            case .failed(let error):
-                throw error
+            let bodies = try await usageClient.fetchModelUsage(apiKey: apiKey, now: now)
+            let rates = await pricing()
+            let usage = try await loadOffMainActor {
+                try ZAIUsageHistoryMapper.map(bodies, now: now, pricing: rates)
             }
+            var lines: [MetricLine] = []
+            SpendTileMapper.appendTokenUsage(usage, to: &lines, now: now, estimated: true)
+            if usage.daily.contains(where: { $0.totalTokens > 0 && $0.costUSD == nil }) {
+                let warning = "GLM-5.3 pricing unavailable. Showing Z.ai tokens only."
+                AppLog.warn(LogTag.plugin("zai"), warning)
+                return (lines, warning)
+            }
+            return (lines, nil)
         } catch {
             let warning = "Couldn't load Z.ai usage history. \(error.localizedDescription)"
             AppLog.warn(LogTag.plugin("zai"), warning)
             return ([], warning)
-        }
-    }
-
-    /// Run a usage call and classify the outcome: the body on 2xx, an auth failure on
-    /// 401/403, or a typed failure for any other non-2xx, transport error, or empty body.
-    private func load(_ call: () async throws -> HTTPResponse) async -> UsageResult {
-        do {
-            let response = try await call()
-            if response.statusCode == 401 || response.statusCode == 403 { return .authFailure }
-            guard (200..<300).contains(response.statusCode) else {
-                return .failed(.requestFailed(response.statusCode))
-            }
-            return .success(response.body)
-        } catch {
-            return .failed(.connectionFailed)
-        }
-    }
-
-    /// Run the optional subscription call — never throws into the snapshot: a transport error, a
-    /// non-2xx, or an auth failure all just mean "no plan name this refresh". Returns just the body
-    /// (the only thing the mapper consumes); the outcome is otherwise discarded.
-    private func loadOptional(_ call: () async throws -> HTTPResponse) async -> Data? {
-        do {
-            let response = try await call()
-            guard (200..<300).contains(response.statusCode) else { return nil }
-            return response.body
-        } catch {
-            return nil
         }
     }
 }
@@ -153,10 +116,4 @@ extension ZAIProvider: APIKeyManaging {
     func currentAPIKey() -> String? { authStore.currentAPIKey() }
     func saveAPIKey(_ key: String) throws { try authStore.saveAPIKey(key) }
     func deleteAPIKey() throws { try authStore.deleteAPIKey() }
-}
-
-private enum UsageResult {
-    case success(Data)
-    case authFailure
-    case failed(ZAIUsageError)
 }
