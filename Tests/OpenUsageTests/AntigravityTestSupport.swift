@@ -139,6 +139,7 @@ func antigravityStepMetadata(timestamp: UInt64) -> [UInt8] {
     antigravityBytesField(1, antigravityVarintField(1, timestamp))
 }
 
+/// `error` ends a failed call.
 func antigravityGenerationBlob(
     model: String?,
     input: UInt64,
@@ -146,7 +147,8 @@ func antigravityGenerationBlob(
     cacheRead: UInt64 = 0,
     systemPrompt: UInt64 = 0,
     label: String? = nil,
-    timestamp: UInt64?
+    timestamp: UInt64?,
+    error: String? = nil
 ) -> [UInt8] {
     let usage = antigravityVarintField(1, systemPrompt)
         + antigravityVarintField(2, input)
@@ -166,7 +168,12 @@ func antigravityGenerationBlob(
         let wallClock = antigravityVarintField(1, timestamp)
         event += antigravityBytesField(9, antigravityBytesField(4, wallClock))
     }
-    return antigravityBytesField(1, event)
+
+    var record: [UInt8] = []
+    if let error {
+        record += antigravityBytesField(5, Array(error.utf8))
+    }
+    return record + antigravityBytesField(1, event)
 }
 
 struct AntigravityFixtureRow: Sendable {

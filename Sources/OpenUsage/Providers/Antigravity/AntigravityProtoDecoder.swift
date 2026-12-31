@@ -107,12 +107,15 @@ enum AntigravityProtoDecoder {
     }
 
     /// `gen_metadata.data` wraps its event in field 1: internal model ID 19, display label 21, token
-    /// counts 4, and optional timing 9 (whose field 4 is a Timestamp message). Which name to price by is
-    /// the scanner's call; the decoder only extracts. Rows with neither ID nor label that carry only a
-    /// system-prompt count are bookkeeping (prompt-context records), not generations, and produce no
-    /// event. `stepMetadata` is the correlated `steps.metadata` blob, consulted only when the embedded
-    /// timing is missing; it is the sole fallback because file modification times move on every write.
-    /// With neither timestamp the event is dropped rather than assigned to a day.
+    /// counts 4, and optional timing 9 (whose field 4 is a Timestamp message). A failed call has its error
+    /// in field 5. Which name to price by is the scanner's call; the decoder only extracts.
+    /// `stepMetadata` is the correlated `steps.metadata` blob, consulted only when the embedded timing is
+    /// missing; it is the sole fallback because file modification times move on every write. With neither
+    /// timestamp the event is dropped rather than assigned to a day.
+    ///
+    /// Two kinds of record carry just a system-prompt count and produce no event, since the model
+    /// generated nothing: bookkeeping (prompt-context records, with neither ID nor label) and calls that
+    /// failed, for example on a rate limit.
     static func generationEvent(from blob: [UInt8], stepMetadata: [UInt8]? = nil) -> GenerationEvent? {
         guard let wrapped = bytesField(1, in: blob) else { return nil }
 
@@ -128,11 +131,13 @@ enum AntigravityProtoDecoder {
         else { return nil }
 
         let billableInputTokens = systemPromptTokens.addingReportingOverflow(inputTokens)
-        let generated = inputTokens != 0 || outputTokens != 0 || cacheReadTokens != 0
-        guard !billableInputTokens.overflow,
-              modelID != nil || label != nil || generated,
-              generated || billableInputTokens.partialValue != 0
-        else { return nil }
+        guard !billableInputTokens.overflow else { return nil }
+
+        if inputTokens == 0, outputTokens == 0, cacheReadTokens == 0 {
+            guard systemPromptTokens != 0, modelID != nil || label != nil,
+                  bytesField(5, in: blob) == nil
+            else { return nil }
+        }
 
         let embeddedTimestamp = bytesField(9, in: wrapped)
             .flatMap { bytesField(4, in: $0) }

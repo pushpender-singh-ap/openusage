@@ -85,6 +85,20 @@ final class AntigravityProtoDecoderTests: XCTestCase {
         XCTAssertEqual(AntigravityProtoDecoder.generationEvent(from: named)?.inputTokens, 1_298)
     }
 
+    func testFailedCallsCountOnlyWhenTheModelGeneratedSomething() {
+        let rateLimited = antigravityGenerationBlob(
+            model: nil, input: 0, output: 0, systemPrompt: 1_535, label: "Claude Opus 5.5 (Medium)",
+            timestamp: 1_800_000_000, error: "HTTP 429"
+        )
+        let cancelledMidway = antigravityGenerationBlob(
+            model: "gemini-4-neon", input: 100, output: 7, systemPrompt: 1_535,
+            timestamp: 1_800_000_000, error: "context canceled"
+        )
+
+        XCTAssertNil(AntigravityProtoDecoder.generationEvent(from: rateLimited))
+        XCTAssertEqual(AntigravityProtoDecoder.generationEvent(from: cancelledMidway)?.outputTokens, 7)
+    }
+
     func testExtractsStepMetadataTimestamp() {
         let stepMeta = antigravityStepMetadata(timestamp: 1_800_000_000)
         XCTAssertEqual(AntigravityProtoDecoder.timestamp(fromStepMetadata: stepMeta), 1_800_000_000)

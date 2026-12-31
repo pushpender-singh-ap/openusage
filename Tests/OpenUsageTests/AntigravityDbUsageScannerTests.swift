@@ -60,13 +60,17 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         )
     }
 
-    func testBookkeepingRowsDoNotRaiseTheUnknownModelWarning() async throws {
+    func testBookkeepingRowsAndFailedCallsDoNotRaiseTheUnknownModelWarning() async throws {
         let fixture = try makeDatabaseDirectory()
         let timestamp = UInt64(now.timeIntervalSince1970) - 3_600
         let sqlite = AntigravityFakeSQLite(rowsByPath: [fixture.paths[0]: [
             .init(index: 0, blob: antigravityGenerationBlob(model: nil, input: 0, output: 0, systemPrompt: 1_036, timestamp: timestamp)),
             .init(index: 1, blob: antigravityGenerationBlob(
                 model: "gemini-default", input: 10, output: 5, label: "Gemini 3.6 Flash (High)", timestamp: timestamp
+            )),
+            .init(index: 2, blob: antigravityGenerationBlob(
+                model: nil, input: 0, output: 0, systemPrompt: 1_535, label: "Gemini 9 Mystery (High)",
+                timestamp: timestamp, error: "HTTP 429"
             )),
         ]])
         let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
