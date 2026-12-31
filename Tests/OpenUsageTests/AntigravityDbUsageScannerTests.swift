@@ -377,17 +377,10 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
     func testBatchSQLBoundsRowsAndSkipsOversizedBlobsBeforeHexExpansion() {
         let sql = AntigravityDbUsageScanner.dataSQL(after: 42)
 
-        let limit = AntigravityDbUsageScanner.maximumBlobBytes
-
         XCTAssertTrue(sql.contains("WHERE idx > 42 AND data IS NOT NULL"))
         XCTAssertTrue(sql.contains("LIMIT \(AntigravityDbUsageScanner.batchSize)"))
-        XCTAssertTrue(sql.contains("length(g.data) <= \(limit)"))
+        XCTAssertTrue(sql.contains("length(g.data) <= \(AntigravityDbUsageScanner.maximumBlobBytes)"))
         XCTAssertTrue(sql.contains("THEN hex(g.data) ELSE NULL"))
-        XCTAssertTrue(sql.contains("length(metadata) <= \(limit) THEN hex(metadata) ELSE NULL END FROM steps WHERE idx = g.idx"))
-
-        let legacySQL = AntigravityDbUsageScanner.dataSQL(after: 42, includeSteps: false)
-        XCTAssertTrue(legacySQL.contains("THEN hex(g.data) ELSE NULL END))"))
-        XCTAssertFalse(legacySQL.contains("steps"))
     }
 
     @MainActor

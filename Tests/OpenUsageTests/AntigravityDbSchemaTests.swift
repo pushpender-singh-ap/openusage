@@ -208,4 +208,40 @@ final class AntigravityDbSchemaTests: XCTestCase {
         ).scan(now: now, pricing: pricing)
         XCTAssertEqual(try XCTUnwrap(scan).series.daily.first?.totalTokens, 15)
     }
+
+    /// A conversation that runs past midnight: its later calls belong to the new day, although the steps
+    /// numbered like those calls ran the evening before.
+    func testCallsCountOnTheDayTheirOwnStepsRan() async throws {
+        let fixture = try makeDatabaseDirectory()
+        let sqlite = SQLiteCLIAccessor()
+        let midnight = Calendar.current.startOfDay(for: now)
+        let details = antigravityBytesField(2, Array(repeating: 1, count: 500))
+        let evening = antigravityHex(antigravityStepMetadata(timestamp: UInt64(midnight.timeIntervalSince1970) - 60) + details)
+        let morning = antigravityHex(antigravityStepMetadata(timestamp: UInt64(midnight.timeIntervalSince1970) + 60) + details)
+        let before = antigravityHex(antigravityGenerationBlob(
+            model: "gemini-3.6-flash", input: 10, output: 5, timestamp: nil, steps: [0, 1, 2]
+        ))
+        let after = antigravityHex(antigravityGenerationBlob(
+            model: "gemini-3.6-flash", input: 100, output: 50, timestamp: nil, steps: [3, 4]
+        ))
+        try sqlite.execute(path: fixture.path, sql: """
+            CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+            INSERT INTO gen_metadata (idx, data) VALUES (0, X'\(before)'), (1, X'\(after)');
+            INSERT INTO steps (idx, metadata) VALUES
+                (0, X'\(evening)'), (1, X'\(evening)'), (2, X'\(evening)'), (3, X'\(morning)'), (4, X'\(morning)');
+            """)
+
+        let result = await AntigravityDbUsageScanner(
+            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+        ).scan(now: now, pricing: pricing)
+        let scan = try XCTUnwrap(result)
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: scan.series.daily.map { ($0.date, $0.totalTokens) }),
+            [
+                DailyUsageAccumulator.dayKey(from: midnight.addingTimeInterval(-60)): 15,
+                DailyUsageAccumulator.dayKey(from: midnight): 150,
+            ]
+        )
+    }
 }

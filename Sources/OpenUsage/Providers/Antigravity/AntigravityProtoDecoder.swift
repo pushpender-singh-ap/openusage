@@ -17,7 +17,14 @@ enum AntigravityProtoDecoder {
         var inputTokens: Int
         var outputTokens: Int
         var cacheReadTokens: Int
-        var timestampSeconds: Int64
+        /// Nil when the record carries no time of its own, as in current versions.
+        var timestampSeconds: Int64?
+        /// The conversation steps this call produced, in order.
+        var stepIndexes: [Int]
+
+        var date: Date? {
+            timestampSeconds.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        }
     }
 
     static func decodeVarint(_ bytes: [UInt8], at offset: Int = 0) -> (value: UInt64, nextOffset: Int)? {
@@ -106,23 +113,31 @@ enum AntigravityProtoDecoder {
             .nilIfEmpty
     }
 
-    /// `gen_metadata.data` wraps its event in field 1: internal model ID 19, display label 21, token
-    /// counts 4, and optional timing 9 (whose field 4 is a Timestamp message). A failed call has its error
-    /// in field 5. Which name to price by is the scanner's call; the decoder only extracts.
-    /// `stepMetadata` is the correlated `steps.metadata` blob, consulted only when the embedded timing is
-    /// missing; it is the sole fallback because file modification times move on every write. With neither
-    /// timestamp the event is dropped rather than assigned to a day.
+    private static func stepIndexes(in packed: [UInt8]) -> [Int] {
+        var indexes: [Int] = []
+        var offset = 0
+        while let step = decodeVarint(packed, at: offset) {
+            offset = step.nextOffset
+            if let index = Int(exactly: step.value) { indexes.append(index) }
+        }
+        return indexes
+    }
+
+    /// `gen_metadata.data` holds the call's steps (field 2), the error if it failed (5), and its event
+    /// (1): internal model ID 19, display label 21, token counts 4, and optional timing 9 (whose field 4
+    /// is a Timestamp message). Which name to price by, and when a record without a time ran, are the
+    /// scanner's call; the decoder only extracts.
     ///
     /// Two kinds of record carry just a system-prompt count and produce no event, since the model
     /// generated nothing: bookkeeping (prompt-context records, with neither ID nor label) and calls that
     /// failed, for example on a rate limit.
-    static func generationEvent(from blob: [UInt8], stepMetadata: [UInt8]? = nil) -> GenerationEvent? {
-        guard let wrapped = bytesField(1, in: blob) else { return nil }
+    static func generationEvent(from record: [UInt8]) -> GenerationEvent? {
+        guard let event = bytesField(1, in: record),
+              let usage = bytesField(4, in: event)
+        else { return nil }
 
-        let modelID = trimmedString(19, in: wrapped)
-        let label = trimmedString(21, in: wrapped)
-
-        guard let usage = bytesField(4, in: wrapped) else { return nil }
+        let modelID = trimmedString(19, in: event)
+        let label = trimmedString(21, in: event)
 
         guard let systemPromptTokens = Int(exactly: varintField(1, in: usage) ?? 0),
               let inputTokens = Int(exactly: varintField(2, in: usage) ?? 0),
@@ -135,15 +150,9 @@ enum AntigravityProtoDecoder {
 
         if inputTokens == 0, outputTokens == 0, cacheReadTokens == 0 {
             guard systemPromptTokens != 0, modelID != nil || label != nil,
-                  bytesField(5, in: blob) == nil
+                  bytesField(5, in: record) == nil
             else { return nil }
         }
-
-        let embeddedTimestamp = bytesField(9, in: wrapped)
-            .flatMap { bytesField(4, in: $0) }
-            .flatMap(timestampSeconds(in:))
-        guard let timestampSeconds = embeddedTimestamp ?? stepMetadata.flatMap(timestamp(fromStepMetadata:))
-        else { return nil }
 
         return GenerationEvent(
             modelID: modelID,
@@ -151,7 +160,10 @@ enum AntigravityProtoDecoder {
             inputTokens: billableInputTokens.partialValue,
             outputTokens: outputTokens,
             cacheReadTokens: cacheReadTokens,
-            timestampSeconds: timestampSeconds
+            timestampSeconds: bytesField(9, in: event)
+                .flatMap { bytesField(4, in: $0) }
+                .flatMap(timestampSeconds(in:)),
+            stepIndexes: bytesField(2, in: record).map(stepIndexes(in:)) ?? []
         )
     }
 }

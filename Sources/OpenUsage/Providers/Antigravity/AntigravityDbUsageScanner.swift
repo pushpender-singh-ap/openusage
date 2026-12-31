@@ -147,15 +147,10 @@ actor AntigravityDbUsageScanner {
 
     /// `CASE` prevents SQLite from expanding oversized blobs, while the inner `LIMIT` bounds the
     /// maximum hex payload returned by any subprocess to roughly `batchSize * maximumBlobBytes * 2`.
-    /// Modern Antigravity conversation DBs omit timestamps from `gen_metadata.data` and record them
-    /// in `steps.metadata`, correlated by `idx`; `includeSteps: false` serves databases without that table.
-    static func dataSQL(after index: Int, includeSteps: Bool = true) -> String {
-        let stepColumn = includeSteps
-            ? ",\n    'step_hex', (SELECT CASE WHEN length(metadata) <= \(maximumBlobBytes) THEN hex(metadata) ELSE NULL END FROM steps WHERE idx = g.idx)"
-            : ""
-        return """
+    static func dataSQL(after index: Int) -> String {
+        """
         SELECT json_group_array(json_object('index', g.idx, 'hex',
-            CASE WHEN length(g.data) <= \(maximumBlobBytes) THEN hex(g.data) ELSE NULL END\(stepColumn)))
+            CASE WHEN length(g.data) <= \(maximumBlobBytes) THEN hex(g.data) ELSE NULL END))
         FROM (
             SELECT idx, data FROM gen_metadata
             WHERE idx > \(index) AND data IS NOT NULL
@@ -165,9 +160,16 @@ actor AntigravityDbUsageScanner {
         """
     }
 
-    /// Probes the column, not just the table: a `steps` table without `metadata` would make every
-    /// data query fail with "no such column" and strand the whole database as unreadable.
+    /// Probes the column, not just the table: a `steps` table without `metadata` would make the query
+    /// below fail with "no such column" and strand the whole database as unreadable.
     static let stepMetadataProbeSQL = "SELECT 1 FROM pragma_table_info('steps') WHERE name = 'metadata'"
+
+    /// A step's time is the first field of its metadata, within 14 bytes. The rest can be very long.
+    static let stepTimesSQL = """
+        SELECT json_group_array(json_object('index', idx, 'hex', hex(substr(metadata, 1, 32))))
+        FROM steps
+        WHERE metadata IS NOT NULL
+        """
 
     private func cachedDatabase(path: String, since: Date) throws -> CachedDatabase? {
         let fingerprint = try DatabaseFingerprint(path: path)
@@ -188,35 +190,17 @@ actor AntigravityDbUsageScanner {
         var refreshed = cached ?? CachedDatabase(fingerprint: fingerprint, windowStart: since)
         refreshed.fingerprint = fingerprint
         refreshed.windowStart = since
-        refreshed.events.removeAll {
-            Date(timeIntervalSince1970: TimeInterval($0.timestampSeconds)) < since
-        }
-        try readDatabase(path: path, since: since, into: &refreshed)
+        try readNewRecords(path: path, into: &refreshed)
         guard !Task.isCancelled else { return nil }
+        try dateBySteps(&refreshed.events, path: path)
+        refreshed.events.removeAll { event in event.date.map { $0 < since } ?? false }
         scanCache[path] = refreshed
         return refreshed
     }
 
-    private func readDatabase(path: String, since: Date, into cached: inout CachedDatabase) throws {
-        // A database that lacks step timestamps is re-probed whenever it changes, so a store that gains
-        // them later is not read with the legacy query until the app restarts. Rows already dropped for
-        // having no timestamp are re-read, since they can now be dated.
-        if cached.hasStepMetadata != true {
-            let hasStepMetadata = try sqlite.queryValue(path: path, sql: Self.stepMetadataProbeSQL) != nil
-            if hasStepMetadata, cached.hasStepMetadata == false {
-                cached.lastIndex = -1
-                cached.events.removeAll()
-            }
-            cached.hasStepMetadata = hasStepMetadata
-        }
-        let includeSteps = cached.hasStepMetadata ?? false
-
+    private func readNewRecords(path: String, into cached: inout CachedDatabase) throws {
         while !Task.isCancelled {
-            let sql = Self.dataSQL(after: cached.lastIndex, includeSteps: includeSteps)
-            guard let payload = try sqlite.queryValue(path: path, sql: sql) else { break }
-            let rows = try JSONDecoder().decode([Row].self, from: Data(payload.utf8))
-            guard !rows.isEmpty else { break }
-
+            let rows = try readRows(path: path, sql: Self.dataSQL(after: cached.lastIndex))
             for row in rows {
                 guard row.index > cached.lastIndex else {
                     throw SQLiteError.queryFailed("Antigravity generation indices are not strictly increasing")
@@ -228,29 +212,43 @@ actor AntigravityDbUsageScanner {
                     continue
                 }
 
-                guard let blob = Self.bytes(fromHex: hex),
-                      let event = AntigravityProtoDecoder.generationEvent(
-                          from: blob, stepMetadata: row.stepHex.flatMap(Self.bytes(fromHex:))
-                      ),
-                      Date(timeIntervalSince1970: TimeInterval(event.timestampSeconds)) >= since
+                guard let record = Self.bytes(fromHex: hex),
+                      var event = AntigravityProtoDecoder.generationEvent(from: record)
                 else { continue }
+                // The last resort, for a call that lists no steps: the step with the call's own number.
+                // Most calls take several steps, so that one usually ran earlier than the call.
+                event.stepIndexes.append(row.index)
                 cached.events.append(event)
             }
-
             if rows.count < Self.batchSize { break }
         }
     }
 
+    /// Modern conversation databases record times on the steps, not on the calls that produced them.
+    /// Steps are read after the calls that list them, so none are missed. A call that still has no time is
+    /// kept and tried again when the database changes, never assigned to the day the file was modified.
+    private func dateBySteps(_ events: inout [AntigravityProtoDecoder.GenerationEvent], path: String) throws {
+        let undated = events.indices.filter { events[$0].timestampSeconds == nil }
+        guard !undated.isEmpty, try sqlite.queryValue(path: path, sql: Self.stepMetadataProbeSQL) != nil else { return }
+
+        var times: [Int: Int64] = [:]
+        for row in try readRows(path: path, sql: Self.stepTimesSQL) {
+            times[row.index] = row.hex.flatMap(Self.bytes(fromHex:)).flatMap(AntigravityProtoDecoder.timestamp(fromStepMetadata:))
+        }
+        for index in undated {
+            events[index].timestampSeconds = events[index].stepIndexes.lazy.compactMap { times[$0] }.first
+        }
+    }
+
+    private func readRows(path: String, sql: String) throws -> [Row] {
+        guard let payload = try sqlite.queryValue(path: path, sql: sql) else { return [] }
+        return try JSONDecoder().decode([Row].self, from: Data(payload.utf8))
+    }
+
     private struct Row: Decodable {
         let index: Int
+        /// Nil for a record above `maximumBlobBytes`.
         let hex: String?
-        let stepHex: String?
-
-        enum CodingKeys: String, CodingKey {
-            case index
-            case hex
-            case stepHex = "step_hex"
-        }
     }
 
     private static func accumulate(
@@ -259,8 +257,7 @@ actor AntigravityDbUsageScanner {
         pricing: ModelPricing,
         into accumulator: inout DailyUsageAccumulator
     ) {
-        let date = Date(timeIntervalSince1970: TimeInterval(event.timestampSeconds))
-        guard date >= since else { return }
+        guard let date = event.date, date >= since else { return }
 
         let inputAndCached = event.inputTokens.addingReportingOverflow(event.cacheReadTokens)
         let total = inputAndCached.partialValue.addingReportingOverflow(event.outputTokens)
@@ -426,7 +423,5 @@ actor AntigravityDbUsageScanner {
         var lastIndex = -1
         var events: [AntigravityProtoDecoder.GenerationEvent] = []
         var sawOversizedBlob = false
-        /// Whether `steps.metadata` exists; nil until the first probe, and re-probed while false.
-        var hasStepMetadata: Bool?
     }
 }

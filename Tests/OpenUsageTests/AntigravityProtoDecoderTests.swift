@@ -38,8 +38,7 @@ final class AntigravityProtoDecoderTests: XCTestCase {
         XCTAssertEqual(event.timestampSeconds, 1_800_000_000)
     }
 
-    func testRejectsMissingTimestampZeroUsageAndUnrepresentableCounts() {
-        let missingTimestamp = antigravityGenerationBlob(model: "gemini-3.6-flash", input: 1, output: 0, timestamp: nil)
+    func testRejectsZeroUsageAndUnrepresentableCounts() {
         let zeroUsage = antigravityGenerationBlob(model: "gemini-3.6-flash", input: 0, output: 0, timestamp: 1_800_000_000)
         let overflowingTokens = antigravityGenerationBlob(model: "gemini-3.6-flash", input: UInt64.max, output: 0, timestamp: 1_800_000_000)
         let overflowingSystemPrompt = antigravityGenerationBlob(
@@ -47,7 +46,6 @@ final class AntigravityProtoDecoderTests: XCTestCase {
             systemPrompt: 1, timestamp: 1_800_000_000
         )
 
-        XCTAssertNil(AntigravityProtoDecoder.generationEvent(from: missingTimestamp))
         XCTAssertNil(AntigravityProtoDecoder.generationEvent(from: zeroUsage))
         XCTAssertNil(AntigravityProtoDecoder.generationEvent(from: overflowingTokens))
         XCTAssertNil(AntigravityProtoDecoder.generationEvent(from: overflowingSystemPrompt))
@@ -114,19 +112,15 @@ final class AntigravityProtoDecoderTests: XCTestCase {
         XCTAssertNil(AntigravityProtoDecoder.timestamp(fromStepMetadata: [0xff]))
     }
 
-    func testUsesFallbackTimestampWhenTimingBytesMissing() throws {
-        let blobWithoutTimestamp = antigravityGenerationBlob(
-            model: "gemini-3.8-flash",
-            input: 500,
-            output: 100,
-            timestamp: nil
+    func testRecordWithoutATimeListsTheStepsToDateItBy() throws {
+        let blob = antigravityGenerationBlob(
+            model: "gemini-3.8-flash", input: 500, output: 100, timestamp: nil, steps: [3, 4, 300]
         )
-        let event = try XCTUnwrap(AntigravityProtoDecoder.generationEvent(
-            from: blobWithoutTimestamp, stepMetadata: antigravityStepMetadata(timestamp: 1_800_000_123)
-        ))
+        let event = try XCTUnwrap(AntigravityProtoDecoder.generationEvent(from: blob))
         XCTAssertEqual(event.modelID, "gemini-3.8-flash")
         XCTAssertEqual(event.inputTokens, 500)
         XCTAssertEqual(event.outputTokens, 100)
-        XCTAssertEqual(event.timestampSeconds, 1_800_000_123)
+        XCTAssertNil(event.timestampSeconds)
+        XCTAssertEqual(event.stepIndexes, [3, 4, 300])
     }
 }

@@ -139,7 +139,7 @@ func antigravityStepMetadata(timestamp: UInt64) -> [UInt8] {
     antigravityBytesField(1, antigravityVarintField(1, timestamp))
 }
 
-/// `error` ends a failed call.
+/// `steps` are the conversation steps the call produced, and `error` ends a failed call.
 func antigravityGenerationBlob(
     model: String?,
     input: UInt64,
@@ -148,6 +148,7 @@ func antigravityGenerationBlob(
     systemPrompt: UInt64 = 0,
     label: String? = nil,
     timestamp: UInt64?,
+    steps: [UInt64] = [],
     error: String? = nil
 ) -> [UInt8] {
     let usage = antigravityVarintField(1, systemPrompt)
@@ -170,6 +171,9 @@ func antigravityGenerationBlob(
     }
 
     var record: [UInt8] = []
+    if !steps.isEmpty {
+        record += antigravityBytesField(2, steps.flatMap(antigravityVarint))
+    }
     if let error {
         record += antigravityBytesField(5, Array(error.utf8))
     }
