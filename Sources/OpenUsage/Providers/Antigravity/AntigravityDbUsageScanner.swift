@@ -3,20 +3,19 @@ import Foundation
 /// Reads token accounting from Antigravity's local conversation databases, discovered by FelixIsaac
 /// in openusage#1058/#1120. Transcript JSONL files contain no usable generation token counts.
 ///
-/// SQLite batches are bounded, and large protobufs are decoded in place instead of loaded: real
-/// Antigravity sessions can contain generation blobs hundreds of megabytes in size.
+/// Records are decoded one at a time, and large protobufs in place instead of loaded: real Antigravity
+/// sessions can contain generation blobs hundreds of megabytes in size.
 actor AntigravityDbUsageScanner {
     /// Records take about 2 KB, except the newest of a conversation, which also holds the conversation.
     static let maximumLoadedBytes = 65_536
-    static let batchSize = 64
 
-    private let sqlite: SQLiteAccessing
+    private let sqlite: SQLiteReading
     private let conversationsDirectories: @Sendable () throws -> [String]
     private let readFailureReporter: UsageLogReadFailureReporter
     private var scanCache: [String: CachedDatabase] = [:]
 
     init(
-        sqlite: SQLiteAccessing = SQLiteCLIAccessor(),
+        sqlite: SQLiteReading = SQLiteReader(),
         conversationsDirectories: @escaping @Sendable () throws -> [String] = AntigravityDbUsageScanner.defaultConversationsDirectories,
         readFailureWarning: UsageLogReadFailureReporter.Warning? = nil
     ) {
@@ -100,14 +99,14 @@ actor AntigravityDbUsageScanner {
         var accumulator = DailyUsageAccumulator()
 
         for path in paths {
-            guard !Task.isCancelled else { return nil }
             do {
-                let cached = try cachedDatabase(path: path, since: since)
-                guard !Task.isCancelled else { return nil }
-                guard let cached else { continue }
+                guard let cached = try cachedDatabase(path: path, since: since) else { continue }
+                try Task.checkCancellation()
                 for event in cached.events {
                     Self.accumulate(event, since: since, pricing: pricing, into: &accumulator)
                 }
+            } catch is CancellationError {
+                return nil
             } catch {
                 failingPaths[path] = error.localizedDescription
             }
@@ -125,18 +124,13 @@ actor AntigravityDbUsageScanner {
         return result.series.daily.isEmpty && result.unknownModelsByDay.isEmpty ? nil : result
     }
 
-    /// `CASE` returns a null `hex` for a large record, and the `LIMIT` bounds the hex payload of any
-    /// subprocess to `batchSize * maximumLoadedBytes * 2`.
+    /// `CASE` returns a null for a large record, so that SQLite never loads it.
     static func dataSQL(after index: Int) -> String {
         """
-        SELECT json_group_array(json_object('index', idx, 'hex', hex))
-        FROM (
-            SELECT idx, CASE WHEN length(data) <= \(maximumLoadedBytes) THEN hex(data) END AS hex
-            FROM gen_metadata
-            WHERE idx > \(index) AND data IS NOT NULL
-            ORDER BY idx
-            LIMIT \(batchSize)
-        )
+        SELECT idx, CASE WHEN length(data) <= \(maximumLoadedBytes) THEN data END
+        FROM gen_metadata
+        WHERE idx > \(index) AND data IS NOT NULL
+        ORDER BY idx
         """
     }
 
@@ -145,11 +139,7 @@ actor AntigravityDbUsageScanner {
     static let stepMetadataProbeSQL = "SELECT 1 FROM pragma_table_info('steps') WHERE name = 'metadata'"
 
     /// A step's time is the first field of its metadata, within 14 bytes. The rest can be very long.
-    static let stepTimesSQL = """
-        SELECT json_group_array(json_object('index', idx, 'hex', hex(substr(metadata, 1, 32))))
-        FROM steps
-        WHERE metadata IS NOT NULL
-        """
+    static let stepTimesSQL = "SELECT idx, substr(metadata, 1, 32) FROM steps WHERE metadata IS NOT NULL"
 
     private func cachedDatabase(path: String, since: Date) throws -> CachedDatabase? {
         let fingerprint = try DatabaseFingerprint(path: path)
@@ -167,44 +157,47 @@ actor AntigravityDbUsageScanner {
             cached = nil
         }
 
-        var refreshed = cached ?? CachedDatabase(fingerprint: fingerprint, windowStart: since)
-        refreshed.fingerprint = fingerprint
-        refreshed.windowStart = since
-        try readNewRecords(path: path, into: &refreshed)
-        guard !Task.isCancelled else { return nil }
-        try dateBySteps(&refreshed.events, path: path)
-        refreshed.events.removeAll { event in event.date.map { $0 < since } ?? false }
+        let refreshed = try sqlite.read(path: path) { database in
+            var refreshed = cached ?? CachedDatabase(fingerprint: fingerprint, windowStart: since)
+            refreshed.fingerprint = fingerprint
+            refreshed.windowStart = since
+            try readNewRecords(from: database, into: &refreshed)
+            try dateBySteps(&refreshed.events, from: database)
+            refreshed.events.removeAll { event in event.date.map { $0 < since } ?? false }
+            return refreshed
+        }
         scanCache[path] = refreshed
         return refreshed
     }
 
     /// Antigravity appends a record when a call ends, and later only trims the conversation from it, so
     /// each record needs to be read just once.
-    private func readNewRecords(path: String, into cached: inout CachedDatabase) throws {
-        while !Task.isCancelled {
-            let rows = try readRows(path: path, sql: Self.dataSQL(after: cached.lastIndex))
-            for row in rows {
-                guard row.index > cached.lastIndex else {
-                    throw SQLiteError.queryFailed("Antigravity generation indices are not strictly increasing")
-                }
-                cached.lastIndex = row.index
-
-                guard var event = try generationEvent(in: row, path: path) else { continue }
-                // The last resort, for a call that lists no steps: the step with the call's own number.
-                // Most calls take several steps, so that one usually ran earlier than the call.
-                event.stepIndexes.append(row.index)
-                cached.events.append(event)
+    private func readNewRecords(from database: SQLiteConnection, into cached: inout CachedDatabase) throws {
+        try database.forEachRow(of: Self.dataSQL(after: cached.lastIndex)) { row in
+            try Task.checkCancellation()
+            let index = row.int(at: 0)
+            guard index > cached.lastIndex else {
+                throw SQLiteError.queryFailed("Antigravity generation indices are not strictly increasing")
             }
-            if rows.count < Self.batchSize { break }
+            cached.lastIndex = index
+
+            guard var event = try generationEvent(index: index, data: row.bytes(at: 1), in: database) else { return }
+            // The last resort, for a call that lists no steps: the step with the call's own number.
+            // Most calls take several steps, so that one usually ran earlier than the call.
+            event.stepIndexes.append(index)
+            cached.events.append(event)
         }
     }
 
-    private func generationEvent(in row: Row, path: String) throws -> AntigravityProtoDecoder.GenerationEvent? {
-        if let hex = row.hex {
-            return Self.bytes(fromHex: hex).flatMap(AntigravityProtoDecoder.generationEvent(from:))
+    /// `data` is nil for a record above `maximumLoadedBytes`.
+    private func generationEvent(
+        index: Int, data: [UInt8]?, in database: SQLiteConnection
+    ) throws -> AntigravityProtoDecoder.GenerationEvent? {
+        if let data {
+            return AntigravityProtoDecoder.generationEvent(from: data)
         }
         // `idx` is the table's integer primary key, which makes it the rowid too.
-        return try SQLiteBlob.read(path: path, table: "gen_metadata", column: "data", rowID: Int64(row.index)) { blob in
+        return try SQLiteBlob.read(from: database, table: "gen_metadata", column: "data", rowID: Int64(index)) { blob in
             try AntigravityProtoDecoder.generationEvent(count: blob.count, read: blob.bytes(in:))
         }
     }
@@ -212,28 +205,23 @@ actor AntigravityDbUsageScanner {
     /// Modern conversation databases record times on the steps, not on the calls that produced them.
     /// Steps are read after the calls that list them, so none are missed. A call that still has no time is
     /// kept and tried again when the database changes, never assigned to the day the file was modified.
-    private func dateBySteps(_ events: inout [AntigravityProtoDecoder.GenerationEvent], path: String) throws {
+    private func dateBySteps(
+        _ events: inout [AntigravityProtoDecoder.GenerationEvent], from database: SQLiteConnection
+    ) throws {
         let undated = events.indices.filter { events[$0].timestampSeconds == nil }
-        guard !undated.isEmpty, try sqlite.queryValue(path: path, sql: Self.stepMetadataProbeSQL) != nil else { return }
+        guard !undated.isEmpty else { return }
+
+        var hasStepTimes = false
+        try database.forEachRow(of: Self.stepMetadataProbeSQL) { _ in hasStepTimes = true }
+        guard hasStepTimes else { return }
 
         var times: [Int: Int64] = [:]
-        for row in try readRows(path: path, sql: Self.stepTimesSQL) {
-            times[row.index] = row.hex.flatMap(Self.bytes(fromHex:)).flatMap(AntigravityProtoDecoder.timestamp(fromStepMetadata:))
+        try database.forEachRow(of: Self.stepTimesSQL) { row in
+            times[row.int(at: 0)] = row.bytes(at: 1).flatMap(AntigravityProtoDecoder.timestamp(fromStepMetadata:))
         }
         for index in undated {
             events[index].timestampSeconds = events[index].stepIndexes.lazy.compactMap { times[$0] }.first
         }
-    }
-
-    private func readRows(path: String, sql: String) throws -> [Row] {
-        guard let payload = try sqlite.queryValue(path: path, sql: sql) else { return [] }
-        return try JSONDecoder().decode([Row].self, from: Data(payload.utf8))
-    }
-
-    private struct Row: Decodable {
-        let index: Int
-        /// Nil for a record above `maximumLoadedBytes`.
-        let hex: String?
     }
 
     private static func accumulate(
@@ -304,21 +292,6 @@ actor AntigravityDbUsageScanner {
     }
 
     private static let sameRateQualifiers: Set = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "thinking"]
-
-    static func bytes(fromHex hex: String) -> [UInt8]? {
-        guard hex.utf8.count.isMultiple(of: 2) else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(hex.utf8.count / 2)
-
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let next = hex.index(index, offsetBy: 2)
-            guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
-            bytes.append(byte)
-            index = next
-        }
-        return bytes
-    }
 
     /// The `.db` files under every conversations directory, with each directory's listing failure
     /// recorded rather than read as "no usage". Symlinked or repeated stores

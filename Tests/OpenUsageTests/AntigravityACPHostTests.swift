@@ -15,19 +15,20 @@ final class AntigravityACPHostTests: XCTestCase {
     // MARK: - Process discovery
 
     func testRankedCandidatesMatchTheACPAgentOnlyByItsSubcommand() {
-        let ps = """
-        4221 /Applications/Antigravity.app/Contents/MacOS/Antigravity
-        4276 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token tok --app_data_dir antigravity
-        4300 /Users/x/.gemini/antigravity/bin/agentapi
-        55695 \(Self.t3AgentCommand)
-        """
-        XCTAssertEqual(LanguageServerDiscovery.rankedCandidates(psOutput: ps, options: acpOptions).map(\.pid), [55695])
+        let agent = RunningProcess(pid: 55695, command: Self.t3AgentCommand)
+        let running = [
+            RunningProcess(pid: 4221, command: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+            RunningProcess(pid: 4276, command: "/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token tok --app_data_dir antigravity"),
+            RunningProcess(pid: 4300, command: "/Users/x/.gemini/antigravity/bin/agentapi"),
+            agent,
+        ]
+        XCTAssertEqual(LanguageServerDiscovery.rankedCandidates(among: running, options: acpOptions), [agent])
         XCTAssertEqual(LanguageServerDiscovery.firstArgument(command: Self.t3AgentCommand), "acp")
         XCTAssertNil(LanguageServerDiscovery.firstArgument(command: "/Users/x/.local/bin/agy"))
 
         // The earlier `language_server` and `agy` probes must not claim the ACP agent.
         let agy = LanguageServerDiscovery.Options(processName: "agy", markers: [], csrfFlag: "", portFlag: nil)
-        XCTAssertTrue(LanguageServerDiscovery.rankedCandidates(psOutput: "55695 \(Self.t3AgentCommand)", options: agy).isEmpty)
+        XCTAssertTrue(LanguageServerDiscovery.rankedCandidates(among: [agent], options: agy).isEmpty)
     }
 
     // MARK: - Daemon files
@@ -169,10 +170,10 @@ final class AntigravityACPHostTests: XCTestCase {
         options: LanguageServerDiscovery.Options = .init(processName: "agy", markers: [], csrfFlag: "", portFlag: nil)
     ) -> [LanguageServerDiscovery.Result] {
         LanguageServerDiscovery(
-            processRunner: AntigravityProcesses(running: [.init(pid: 55695, command: command, ports: ports)]),
+            processes: AntigravityProcesses(running: [.init(pid: 55695, command: command, ports: ports)]),
             files: FakeFiles(daemonFiles),
             geminiHome: { "/Users/x/.gemini" }
-        ).discoverAll(options)
+        ).discoverAll([options])
     }
 
     private static func withoutToken(port: Int) -> [LanguageServerDiscovery.Endpoint] {

@@ -139,15 +139,6 @@ final class AntigravityProviderTests: XCTestCase {
         XCTAssertNil(LanguageServerDiscovery.extractFlag(command: command, flag: "--missing"))
     }
 
-    func testParseListeningPorts() {
-        let lsof = """
-        COMMAND    PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
-        language_ 4276 rebers    6u  IPv4 0xb01a07fcc634a8e1      0t0  TCP 127.0.0.1:52168 (LISTEN)
-        language_ 4276 rebers    7u  IPv4 0x7eb2d525b7317601      0t0  TCP 127.0.0.1:52169 (LISTEN)
-        """
-        XCTAssertEqual(LanguageServerDiscovery.parseListeningPorts(lsof), [52168, 52169])
-    }
-
     func testMarkerRankExactFlagBeatsPathSubstring() {
         let withFlag = "/x/language_server --app_data_dir antigravity --csrf_token z"
         XCTAssertEqual(LanguageServerDiscovery.markerRank(command: withFlag, markersLower: ["antigravity"]), 0)
@@ -173,21 +164,23 @@ final class AntigravityProviderTests: XCTestCase {
         let agy = "/Users/x/.local/bin/agy"
         XCTAssertTrue(LanguageServerDiscovery.commandMatchesProcess(command: agy, processNameLower: "agy"))
         XCTAssertFalse(LanguageServerDiscovery.commandMatchesProcess(command: ls, processNameLower: "agy"))
+        let app = "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+        XCTAssertTrue(LanguageServerDiscovery.commandMatchesProcess(command: app, processNameLower: "antigravity"))
     }
 
     func testRankedCandidatesFindsLanguageServer() {
-        let ps = """
-        4221 /Applications/Antigravity.app/Contents/MacOS/Antigravity
-        4276 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token tok --app_data_dir antigravity
-        4278 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer) --type=renderer
-        """
+        let running = [
+            RunningProcess(pid: 4221, command: "/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+            RunningProcess(pid: 4276, command: "/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --csrf_token tok --app_data_dir antigravity"),
+            RunningProcess(pid: 4278, command: "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer) --type=renderer"),
+        ]
         let options = LanguageServerDiscovery.Options(
             processName: "language_server",
             markers: ["antigravity", "antigravity-ide"],
             csrfFlag: "--csrf_token",
             portFlag: "--extension_server_port"
         )
-        let candidates = LanguageServerDiscovery.rankedCandidates(psOutput: ps, options: options)
+        let candidates = LanguageServerDiscovery.rankedCandidates(among: running, options: options)
         XCTAssertEqual(candidates.map(\.pid), [4276])
     }
 
@@ -216,6 +209,19 @@ final class AntigravityProviderTests: XCTestCase {
             XCTAssertNil(snapshot.warning, reason)
             XCTAssertEqual(http.requests.first?.url.port, 5001, reason)
         }
+    }
+
+    @MainActor
+    func testAsksTheAppsServerBeforeTheCLIWhicheverStartedFirst() async {
+        let http = antigravityServers(tokensByPort: [5001: "", 5002: ""])
+        let provider = makeAntigravityProvider(http: http, running: [
+            .init(pid: 101, command: "/Users/x/.local/bin/agy", ports: [5001]),
+            .init(pid: 102, command: "/opt/antigravity/bin/language_server --standalone", ports: [5002]),
+        ])
+
+        let snapshot = await provider.refresh()
+        XCTAssertNil(snapshot.warning)
+        XCTAssertEqual(Set(http.requests.map(\.url.port)), [5002])
     }
 
     /// T3 Code's `agy acp` also matches the `antigravity acp` search: its data folder's path says so.

@@ -68,6 +68,8 @@ The transcript logs don't include token accounting, so they aren't used. Missing
 
 OpenUsage looks through the running processes for the app's `language_server` first, then `agy` (on its own or as `agy acp`), then `antigravity acp`. It finds the ports each one listens on and tries them in turn until one answers. Every request goes to `127.0.0.1`.
 
+OpenUsage reads the process list, the ports, and the conversation databases itself. It used to start `ps`, `lsof`, and `sqlite3` for this, which took up most of each refresh.
+
 Newer versions (`agy` 1.6.6 and later, and current desktop builds) refuse local calls that don't include a CSRF token. OpenUsage takes the token from the process's `--csrf_token` argument when there is one. Otherwise it reads the file the process writes for each port, `<gemini dir>/<app data dir>/daemon/cli_<port>.json` (`hub_<port>.json` for the desktop app). The folder follows the process's `--gemini-dir` and `--app-data-dir` flags and defaults to `~/.gemini/antigravity-cli` for `agy` and `~/.gemini/antigravity` for the desktop app. A file that names a different process ID was left behind by a crash and is ignored. Versions that need no token are called without one.
 
 On each process OpenUsage asks the quota-summary endpoint first (`RetrieveUserQuotaSummary`).

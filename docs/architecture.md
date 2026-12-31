@@ -63,6 +63,10 @@ Credential and discovery helpers capture stdout and stderr on separate private q
 are read while the command runs, so large output and a busy shared worker pool cannot strand pipe
 reads. A command that reaches its deadline still terminates its process tree and reports a timeout.
 
+Starting a program takes far longer than a small lookup, so lookups that every Antigravity refresh repeats
+run inside the app: `SystemProcessInspector` lists processes and their ports, and `SQLiteReader` reads the
+conversation databases.
+
 ## Stores
 
 The UI reads from a few observable stores:

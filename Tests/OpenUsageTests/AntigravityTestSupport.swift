@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import OpenUsage
 
@@ -19,8 +20,7 @@ let antigravityPricing = ModelPricing(
 )
 
 /// A temporary conversations directory holding empty database files, removed when `testCase` tears
-/// down. An empty file is a valid empty SQLite database, so real-`sqlite3` tests can create their
-/// own schema in it.
+/// down. An empty file is a valid empty SQLite database, so tests can create their own schema in it.
 func makeAntigravityDatabaseDirectory(
     for testCase: XCTestCase,
     fileNames: [String] = ["conversation.db"]
@@ -37,9 +37,8 @@ func makeAntigravityDatabaseDirectory(
     return (directory, paths)
 }
 
-/// Fakes `ps` and `lsof` for the given processes. Anything else (`security`, most of all) fails the test:
-/// Antigravity must be found without the Keychain.
-struct AntigravityProcesses: ProcessRunning {
+/// The only processes a test's provider can see.
+struct AntigravityProcesses: ProcessInspecting {
     struct Process: Sendable {
         var pid: Int32
         var command: String
@@ -48,20 +47,12 @@ struct AntigravityProcesses: ProcessRunning {
 
     var running: [Process] = []
 
-    func run(executable: String, arguments: [String], environment: [String: String], timeout: TimeInterval) throws -> ProcessResult {
-        switch (executable as NSString).lastPathComponent {
-        case "ps":
-            let lines = running.map { "\($0.pid) \($0.command)" }
-            return ProcessResult(exitCode: 0, stdout: lines.joined(separator: "\n"), stderr: "")
-        case "lsof":
-            let process = running.first { String($0.pid) == arguments.last }
-            let lines = (process?.ports ?? []).map { "agy \(arguments.last ?? "") user 12u IPv4 0x0 0t0 TCP 127.0.0.1:\($0) (LISTEN)" }
-            // Like the real one, `lsof` exits with 1 when nothing matches.
-            return ProcessResult(exitCode: lines.isEmpty ? 1 : 0, stdout: lines.joined(separator: "\n"), stderr: "")
-        default:
-            XCTFail("unexpected subprocess: \(executable)")
-            return ProcessResult(exitCode: 1, stdout: "", stderr: "")
-        }
+    func runningProcesses() -> [RunningProcess] {
+        running.map { RunningProcess(pid: $0.pid, command: $0.command) }
+    }
+
+    func listeningPorts(of pid: Int32) -> [Int] {
+        running.first { $0.pid == pid }?.ports ?? []
     }
 }
 
@@ -99,7 +90,7 @@ func makeAntigravityProvider(
     AntigravityProvider(
         usageClient: AntigravityUsageClient(lsHTTP: http),
         discovery: LanguageServerDiscovery(
-            processRunner: AntigravityProcesses(running: running),
+            processes: AntigravityProcesses(running: running),
             files: FakeFiles(daemonFiles),
             geminiHome: { "/Users/x/.gemini" }
         ),
@@ -190,7 +181,8 @@ struct AntigravityFixtureRow: Sendable {
     var blob: [UInt8]
 }
 
-final class AntigravityFakeSQLite: SQLiteAccessing, @unchecked Sendable {
+/// Serves each path's rows from a database in memory, where the scanner's own queries run on them.
+final class AntigravityFakeSQLite: SQLiteReading, @unchecked Sendable {
     private let lock = NSLock()
     private var rowsByPath: [String: [AntigravityFixtureRow]]
     private var cursors: [Int] = []
@@ -203,31 +195,35 @@ final class AntigravityFakeSQLite: SQLiteAccessing, @unchecked Sendable {
         self.cancellingPath = cancellingPath
     }
 
-    func queryValue(path: String, sql: String) throws -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-
+    func read<Result>(path: String, _ body: (SQLiteConnection) throws -> Result) throws -> Result {
         if failingPaths.contains(path) {
             throw SQLiteError.queryFailed("database locked")
         }
         if path == cancellingPath { withUnsafeCurrentTask { $0?.cancel() } }
-        if sql == AntigravityDbUsageScanner.stepMetadataProbeSQL { return nil }
-        let marker = "WHERE idx > "
-        guard let markerRange = sql.range(of: marker),
-              let cursor = Int(sql[markerRange.upperBound...].split(whereSeparator: \.isWhitespace).first ?? "")
-        else {
-            throw SQLiteError.queryFailed("missing batch cursor")
-        }
-        cursors.append(cursor)
 
-        let rows: [[String: Any]] = rowsByPath[path, default: []]
-            .filter { $0.index > cursor }
-            .sorted { $0.index < $1.index }
-            .prefix(AntigravityDbUsageScanner.batchSize)
-            .map { ["index": $0.index, "hex": antigravityHex($0.blob)] }
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(sqlite3_open(":memory:", &handle), SQLITE_OK)
+        let database = SQLiteConnection(handle: try XCTUnwrap(handle))
+        let rows = lock.withLock { rowsByPath[path, default: []] }
+        let sql = "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);"
+            + rows.map { "INSERT INTO gen_metadata (idx, data) VALUES (\($0.index), X'\(antigravityHex($0.blob))');" }.joined()
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw database.error }
 
-        let json = try JSONSerialization.data(withJSONObject: rows)
-        return String(decoding: json, as: UTF8.self)
+        sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_STMT), { _, fake, _, sql in
+            guard let fake, let sql else { return 0 }
+            Unmanaged<AntigravityFakeSQLite>.fromOpaque(fake).takeUnretainedValue()
+                .recordCursor(of: String(cString: sql.assumingMemoryBound(to: CChar.self)))
+            return 0
+        }, Unmanaged.passUnretained(self).toOpaque())
+        return try body(database)
+    }
+
+    private func recordCursor(of sql: String) {
+        guard let marker = sql.range(of: "WHERE idx > "),
+              let cursor = Int(sql[marker.upperBound...].prefix { !$0.isWhitespace })
+        else { return }
+        lock.withLock { cursors.append(cursor) }
     }
 
     func append(_ row: AntigravityFixtureRow, to path: String) {
@@ -237,6 +233,4 @@ final class AntigravityFakeSQLite: SQLiteAccessing, @unchecked Sendable {
     var queriedCursors: [Int] {
         lock.withLock { cursors }
     }
-
-    func execute(path: String, sql: String) throws {}
 }

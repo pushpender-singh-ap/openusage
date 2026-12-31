@@ -79,7 +79,7 @@ final class AntigravityProvider: ProviderRuntime {
     func hasLocalCredentials() async -> Bool {
         if await dbUsageScanner.hasStores() { return true }
         return await loadOffMainActor { [discovery, servers = Self.servers] in
-            servers.contains { !discovery.discoverAll($0).isEmpty }
+            !discovery.discoverAll(servers).isEmpty
         }
     }
 
@@ -137,16 +137,12 @@ final class AntigravityProvider: ProviderRuntime {
     /// The first usable answer from a running server. Several can run at once (a terminal `agy` beside
     /// T3 Code's agent), so one that refuses or fails doesn't hide the next.
     private func probe() async -> LiveQuotas? {
-        // T3 Code's `agy acp` matches two of the searches, since its data folder's path says "antigravity".
-        var probedPIDs: Set<Int32> = []
-        for options in Self.servers {
-            let found = await loadOffMainActor { [discovery] in discovery.discoverAll(options) }
-            for server in found where probedPIDs.insert(server.pid).inserted {
-                if let quotas = await probe(server) { return quotas }
-            }
+        let found = await loadOffMainActor { [discovery, servers = Self.servers] in discovery.discoverAll(servers) }
+        for server in found {
+            if let quotas = await probe(server) { return quotas }
         }
-        if !probedPIDs.isEmpty {
-            AppLog.warn(LogTag.plugin("antigravity"), "no live quotas: none of the running servers gave a usable answer (pids \(probedPIDs.sorted()))")
+        if !found.isEmpty {
+            AppLog.warn(LogTag.plugin("antigravity"), "no live quotas: none of the running servers gave a usable answer (pids \(found.map(\.pid).sorted()))")
         }
         return nil
     }

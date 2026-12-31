@@ -4,10 +4,10 @@ import Foundation
 /// CLI, or that CLI hosted as an ACP agent) and returns the loopback endpoints + CSRF tokens needed to
 /// call their local Connect-RPC service.
 ///
-/// Scans `ps` for the process, matches it by name + marker flags, and reads its listening TCP ports via
-/// `lsof`. The CSRF token comes from the process's argv (`--csrf_token`) or, for builds that keep it out
-/// of `ps`, from the daemon file the server publishes for each port. All work is blocking subprocess and
-/// file I/O, so call `discoverAll` off the main actor (e.g. via `loadOffMainActor`).
+/// Looks through the running processes, matches them by name + marker flags, and reads the TCP ports each
+/// one listens on. The CSRF token comes from the process's argv (`--csrf_token`) or, for builds that keep
+/// it out of there, from the daemon file the server publishes for each port. All work is blocking, so call
+/// `discoverAll` off the main actor (e.g. via `loadOffMainActor`).
 struct LanguageServerDiscovery: Sendable {
     struct Options: Sendable {
         /// Executable name to match (e.g. `language_server`, `agy`).
@@ -37,50 +37,50 @@ struct LanguageServerDiscovery: Sendable {
         var endpoints: [Endpoint]
     }
 
-    var processRunner: ProcessRunning = SystemProcessRunner()
+    var processes: ProcessInspecting = SystemProcessInspector()
     var files: TextFileAccessing = LocalTextFileAccessor()
     /// The Gemini home a process uses unless its argv names another.
     var geminiHome: @Sendable () -> String = { AntigravityDbUsageScanner.geminiHome }
 
-    /// Every matching process with something to call, best marker match first. Several can run at once
-    /// (a terminal `agy` beside T3 Code's agent), so callers can move on when one refuses or fails.
-    func discoverAll(_ options: Options) -> [Result] {
-        guard let psOutput = try? processRunner.run(
-            executable: "/bin/ps",
-            arguments: ["-ax", "-o", "pid=,command="],
-            environment: [:],
-            timeout: 5
-        ), psOutput.succeeded else {
-            AppLog.warn(.subprocess, "ls discover: ps failed for \(options.processName)")
+    /// Every matching process with something to call, in the order of `servers` and then best marker match
+    /// first. Several can run at once (a terminal `agy` beside T3 Code's agent), so callers can move on
+    /// when one refuses or fails.
+    func discoverAll(_ servers: [Options]) -> [Result] {
+        let running: [RunningProcess]
+        do {
+            running = try processes.runningProcesses()
+        } catch {
+            AppLog.warn(.subprocess, "ls discover: couldn't list processes: \(error.localizedDescription)")
             return []
         }
 
-        let candidates = Self.rankedCandidates(psOutput: psOutput.stdout, options: options)
-        guard !candidates.isEmpty else {
-            AppLog.info(.subprocess, "ls discover: \(options.processName) process not found")
-            return []
+        // T3 Code's `agy acp` matches two searches, since its data folder's path says "antigravity".
+        var seen: Set<Int32> = []
+        let results = servers.flatMap { options in
+            Self.rankedCandidates(among: running, options: options)
+                .filter { seen.insert($0.pid).inserted }
+                .compactMap { result(for: $0, options: options) }
+        }
+        if results.isEmpty {
+            AppLog.info(.subprocess, "ls discover: found no \(servers.map(\.processName).joined(separator: ", ")) server")
+        }
+        return results
+    }
+
+    private func result(for process: RunningProcess, options: Options) -> Result? {
+        var ports: [Int] = []
+        do {
+            ports = try processes.listeningPorts(of: process.pid)
+        } catch {
+            AppLog.warn(.subprocess, "ls discover: couldn't read the ports of \(options.processName) pid=\(process.pid): \(error.localizedDescription)")
         }
 
-        let lsofPath = ["/usr/sbin/lsof", "/usr/bin/lsof"].first { FileManager.default.fileExists(atPath: $0) }
+        let endpoints = endpoints(pid: process.pid, command: process.command, ports: ports, options: options)
+        guard !endpoints.isEmpty else { return nil }
 
-        return candidates.compactMap { candidate in
-            var ports: [Int] = []
-            if let lsofPath, let result = try? processRunner.run(
-                executable: lsofPath,
-                arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(candidate.pid)],
-                environment: [:],
-                timeout: 5
-            ), result.succeeded {
-                ports = Self.parseListeningPorts(result.stdout)
-            }
-
-            let endpoints = endpoints(pid: candidate.pid, command: candidate.command, ports: ports, options: options)
-            guard !endpoints.isEmpty else { return nil }
-
-            let csrf = endpoints.contains { !$0.csrf.isEmpty } ? "found" : "none"
-            AppLog.info(.subprocess, "ls discover: found \(options.processName) pid=\(candidate.pid) ports=\(ports) csrf=\(csrf)")
-            return Result(pid: candidate.pid, endpoints: endpoints)
-        }
+        let csrf = endpoints.contains { !$0.csrf.isEmpty } ? "found" : "none"
+        AppLog.info(.subprocess, "ls discover: found \(options.processName) pid=\(process.pid) ports=\(ports) csrf=\(csrf)")
+        return Result(pid: process.pid, endpoints: endpoints)
     }
 
     /// The addresses to try on one process: those it published in a daemon file, then every other port.
@@ -120,8 +120,8 @@ struct LanguageServerDiscovery: Sendable {
 
     // MARK: - Daemon files
 
-    /// The addresses `pid` published, each with its own token. Only ports `lsof` saw it listening on
-    /// count, so a token never goes to a port the process doesn't own.
+    /// The addresses `pid` published, each with its own token. Only ports it is listening on count, so a
+    /// token never goes to a port the process doesn't own.
     private func publishedEndpoints(
         pid: Int32,
         command: String,
@@ -201,33 +201,25 @@ struct LanguageServerDiscovery: Sendable {
 
     // MARK: - Pure helpers (port of the Rust host logic; unit-tested directly)
 
-    /// Parse `ps -ax -o pid=,command=` output into the candidates that match the process + markers,
-    /// sorted by marker rank (exact flag match before path-substring match).
-    static func rankedCandidates(psOutput: String, options: Options) -> [(pid: Int32, command: String)] {
+    /// The processes that match the name + markers, sorted by marker rank (exact flag match before
+    /// path-substring match).
+    static func rankedCandidates(among running: [RunningProcess], options: Options) -> [RunningProcess] {
         let processNameLower = options.processName.lowercased()
         let markersLower = options.markers
             .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
             .filter { !$0.isEmpty }
 
-        var ranked: [(rank: Int, pid: Int32, command: String)] = []
-        for rawLine in psOutput.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty,
-                  let spaceIndex = line.firstIndex(where: { $0 == " " || $0 == "\t" })
-            else { continue }
-            let pidString = String(line[..<spaceIndex])
-            let command = String(line[line.index(after: spaceIndex)...]).trimmingCharacters(in: .whitespaces)
-            guard let pid = Int32(pidString),
-                  commandMatchesProcess(command: command, processNameLower: processNameLower),
+        let ranked = running.compactMap { process -> (rank: Int, process: RunningProcess)? in
+            let command = process.command
+            guard commandMatchesProcess(command: command, processNameLower: processNameLower),
                   options.subcommand.map({ firstArgument(command: command) == $0 }) ?? true,
                   let rank = markerRank(command: command, markersLower: markersLower)
-            else { continue }
-            ranked.append((rank, pid, command))
+            else { return nil }
+            return (rank, process)
         }
-
         return ranked
             .sorted { $0.rank < $1.rank }
-            .map { (pid: $0.pid, command: $0.command) }
+            .map(\.process)
     }
 
     /// Extract the value of a CLI flag from a command string. Handles `--flag value` and `--flag=value`.
@@ -245,7 +237,7 @@ struct LanguageServerDiscovery: Sendable {
     }
 
     /// The first argument after the executable (the `acp` in `…/antigravity acp --gemini-dir …`). Splits
-    /// on spaces like `extractFlag`, since `ps` doesn't quote an executable path.
+    /// on spaces like `extractFlag`, since the command doesn't quote an executable path.
     static func firstArgument(command: String) -> String? {
         command.split(whereSeparator: { $0 == " " || $0 == "\t" }).dropFirst().first.map(String.init)
     }
@@ -287,6 +279,9 @@ struct LanguageServerDiscovery: Sendable {
 
     static func commandMatchesProcess(command: String, processNameLower: String) -> Bool {
         guard !processNameLower.isEmpty else { return false }
+        // Every rule below needs the name somewhere in the command. Nearly all of the Mac's processes stop
+        // here, which takes a fraction of the time that the rules do.
+        guard strcasestr(command, processNameLower) != nil else { return false }
 
         let exeName = (argv0(command: command) as NSString).lastPathComponent.lowercased()
         if exeName == processNameLower { return true }
@@ -298,23 +293,5 @@ struct LanguageServerDiscovery: Sendable {
         return commandLower.hasSuffix("/\(processNameLower)")
             || commandLower.contains("/\(processNameLower) ")
             || commandLower.contains("/\(processNameLower)\t")
-    }
-
-    /// Parse listening port numbers from `lsof -nP -iTCP -sTCP:LISTEN` output (deduped, ascending).
-    static func parseListeningPorts(_ output: String) -> [Int] {
-        var ports = Set<Int>()
-        for line in output.split(whereSeparator: \.isNewline) {
-            guard line.contains("LISTEN") else { continue }
-            // e.g. "... TCP 127.0.0.1:52168 (LISTEN)" — scan tokens in reverse for the address:port.
-            for token in line.split(separator: " ").reversed() {
-                if let colon = token.lastIndex(of: ":"),
-                   let port = Int(token[token.index(after: colon)...]),
-                   port > 0, port < 65_536 {
-                    ports.insert(port)
-                    break
-                }
-            }
-        }
-        return ports.sorted()
     }
 }

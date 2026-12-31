@@ -99,8 +99,8 @@ final class AntigravityDbSchemaTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(result).series.daily.first?.totalTokens, 15)
     }
 
-    /// Reads a real SQLite database through `sqlite3`, so the `steps` correlation and the
-    /// missing-`steps` fallback run against the actual schema.
+    /// Reads a real SQLite database, so the `steps` correlation and the missing-`steps` fallback run
+    /// against the actual schema.
     func testEventsWithoutAnyTimestampAreNotAttributedToDatabaseModificationDay() async throws {
         let fixture = try makeDatabaseDirectory()
         let path = fixture.path
@@ -117,14 +117,14 @@ final class AntigravityDbSchemaTests: XCTestCase {
 
         try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: path)
         let firstScan = await AntigravityDbUsageScanner(
-            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+            conversationsDirectories: { [fixture.url.path] }
         ).scan(now: now, pricing: pricing)
         let first = try XCTUnwrap(firstScan)
 
         let later = now.addingTimeInterval(86_400)
         try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: path)
         let secondScan = await AntigravityDbUsageScanner(
-            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+            conversationsDirectories: { [fixture.url.path] }
         ).scan(now: later, pricing: pricing)
         let second = try XCTUnwrap(secondScan)
 
@@ -135,7 +135,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
         // The same rows without a `steps` table use the legacy query and still skip the undated event.
         try sqlite.execute(path: path, sql: "DROP TABLE steps")
         let legacyScan = await AntigravityDbUsageScanner(
-            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+            conversationsDirectories: { [fixture.url.path] }
         ).scan(now: later, pricing: pricing)
         let legacy = try XCTUnwrap(legacyScan)
         XCTAssertEqual(legacy.series.daily, first.series.daily)
@@ -155,7 +155,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
             """)
 
         let scan = await AntigravityDbUsageScanner(
-            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+            conversationsDirectories: { [fixture.url.path] }
         ).scan(now: now, pricing: pricing)
         XCTAssertEqual(try XCTUnwrap(scan).series.daily.first?.totalTokens, 15)
     }
@@ -171,7 +171,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
             INSERT INTO gen_metadata (idx, data) VALUES (0, X'\(undatedHex)');
             """)
-        let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
+        let scanner = AntigravityDbUsageScanner(conversationsDirectories: { [fixture.url.path] })
 
         let undatedScan = await scanner.scan(now: now, pricing: pricing)
         XCTAssertNil(undatedScan)
@@ -204,7 +204,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
         XCTAssertEqual(try sqlite.queryValue(path: fixture.path, sql: "PRAGMA journal_mode"), "wal")
 
         let scan = await AntigravityDbUsageScanner(
-            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+            conversationsDirectories: { [fixture.url.path] }
         ).scan(now: now, pricing: pricing)
         XCTAssertEqual(try XCTUnwrap(scan).series.daily.first?.totalTokens, 15)
     }
@@ -233,7 +233,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
             """)
 
         let result = await AntigravityDbUsageScanner(
-            sqlite: sqlite, conversationsDirectories: { [fixture.url.path] }
+            conversationsDirectories: { [fixture.url.path] }
         ).scan(now: now, pricing: pricing)
         let scan = try XCTUnwrap(result)
         XCTAssertEqual(
@@ -266,7 +266,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
             INSERT INTO gen_metadata (idx, data) VALUES (0, readfile('\(untrimmed.path)'));
             INSERT INTO steps (idx, metadata) VALUES (0, X'\(step)');
             """)
-        let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
+        let scanner = AntigravityDbUsageScanner(conversationsDirectories: { [fixture.url.path] })
 
         let first = await scanner.scan(now: now, pricing: pricing)
         XCTAssertEqual(try XCTUnwrap(first).series.daily.first?.totalTokens, 150)

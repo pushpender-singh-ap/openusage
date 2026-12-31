@@ -163,11 +163,11 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         XCTAssertEqual(scan.modelUsage?.daily.first?.models.first?.model, "gemini-3.6-flash")
     }
 
-    func testScansMultipleBoundedBatches() async throws {
+    func testReadsEveryRecordAcrossGapsInTheirNumbers() async throws {
         let fixture = try makeDatabaseDirectory()
         let timestamp = UInt64(now.timeIntervalSince1970) - 3_600
         let blob = antigravityGenerationBlob(model: "gemini-3.6-flash", input: 10, output: 5, timestamp: timestamp)
-        let rowCount = AntigravityDbUsageScanner.batchSize * 2 + 1
+        let rowCount = 129
         let rows = (0..<rowCount).map { AntigravityFixtureRow(index: $0 * 2, blob: blob) }
         let sqlite = AntigravityFakeSQLite(rowsByPath: [fixture.paths[0]: rows])
         let scanner = AntigravityDbUsageScanner(sqlite: sqlite, conversationsDirectories: { [fixture.url.path] })
@@ -349,12 +349,35 @@ final class AntigravityDbUsageScannerTests: XCTestCase {
         XCTAssertNil(cancelled)
     }
 
-    func testBatchSQLBoundsRowsAndLeavesLargeRecordsUnexpanded() {
+    /// After an error the reader starts over, so the records it had already passed on come again.
+    func testRecordsReadBeforeARetryCountOnce() async throws {
+        struct RetryingSQLite: SQLiteReading {
+            let sqlite: AntigravityFakeSQLite
+
+            func read<Result>(path: String, _ body: (SQLiteConnection) throws -> Result) throws -> Result {
+                _ = try sqlite.read(path: path, body)
+                return try sqlite.read(path: path, body)
+            }
+        }
+        let fixture = try makeDatabaseDirectory()
+        let blob = antigravityGenerationBlob(
+            model: "gemini-3.6-flash", input: 10, output: 5, timestamp: UInt64(now.timeIntervalSince1970) - 3_600
+        )
+        let sqlite = AntigravityFakeSQLite(rowsByPath: [fixture.paths[0]: [.init(index: 0, blob: blob)]])
+        let scanner = AntigravityDbUsageScanner(
+            sqlite: RetryingSQLite(sqlite: sqlite), conversationsDirectories: { [fixture.url.path] }
+        )
+
+        let scan = await scanner.scan(now: now, pricing: pricing)
+        XCTAssertEqual(try XCTUnwrap(scan).series.daily.first?.totalTokens, 15)
+        XCTAssertEqual(sqlite.queriedCursors, [-1, -1])
+    }
+
+    func testDataSQLStartsAfterTheLastRecordAndLeavesLargeOnesUnloaded() {
         let sql = AntigravityDbUsageScanner.dataSQL(after: 42)
 
         XCTAssertTrue(sql.contains("WHERE idx > 42 AND data IS NOT NULL"))
-        XCTAssertTrue(sql.contains("LIMIT \(AntigravityDbUsageScanner.batchSize)"))
-        XCTAssertTrue(sql.contains("CASE WHEN length(data) <= \(AntigravityDbUsageScanner.maximumLoadedBytes) THEN hex(data) END"))
+        XCTAssertTrue(sql.contains("CASE WHEN length(data) <= \(AntigravityDbUsageScanner.maximumLoadedBytes) THEN data END"))
     }
 
     @MainActor
